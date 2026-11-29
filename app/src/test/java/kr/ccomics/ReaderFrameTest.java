@@ -278,7 +278,7 @@ public class ReaderFrameTest {
     assertFalse(reader.handleLongPress(offPress));
     offPress.recycle();
 
-    // 실제 터치에서 미세 흔들림(12dp)이 있어도 400ms 뒤 정상 동작하고, 큰 스와이프(36dp)는 취소된다.
+    // 실제 터치에서 미세 흔들림(12dp)이 있어도 판정 시간 뒤 정상 동작하고, 큰 스와이프(36dp)는 취소된다.
     host.prefs.edit().putBoolean("longPressVolume", true).apply();
     reader.readGestures();
     long t = android.os.SystemClock.uptimeMillis();
@@ -296,6 +296,43 @@ public class ReaderFrameTest {
     reader.onTouchEvent(bigMove);
     bigMove.recycle();
     assertFalse("intentional swipe should cancel edge long press", reader.edgeLongPressArmed);
+  }
+
+  @Test
+  public void longPressTimeIsConfigurableAndDefaultsToSixHundredMs() {
+    host.prefs.edit().remove("longPressMs").apply();
+    reader.readGestures();
+    assertEquals(600L, reader.longPressMs);
+    host.prefs.edit().putLong("longPressMs", 1000L).apply();
+    reader.readGestures();
+    assertEquals(1000L, reader.longPressMs);
+    host.prefs.edit().putLong("longPressMs", 123L).apply();
+    reader.readGestures();
+    assertEquals(600L, reader.longPressMs);
+  }
+
+  @Test
+  public void volumeHintShowsOnlyForPendingVolumeAndRespectsToggle() {
+    host.reader = reader;
+    host.frame = new android.widget.FrameLayout(host);
+    host.frame.addView(reader, -1, -1);
+    host.prefs.edit().putBoolean("volumeHint", true).apply();
+    host.volumeHintBookId = reader.book.id;
+    host.volumeHintLabel = "다음 권";
+    host.showVolumeHintIfPending(reader.book);
+    assertNotNull(host.volumeHint);
+    assertEquals(host.frame, host.volumeHint.getParent());
+    assertEquals(0, host.volumeHintBookId);
+    host.hideVolumeHint();
+
+    host.showVolumeHintIfPending(reader.book); // 예약 없이 연 책은 표시하지 않는다
+    assertNull(host.volumeHint);
+
+    host.prefs.edit().putBoolean("volumeHint", false).apply();
+    host.volumeHintBookId = reader.book.id;
+    host.volumeHintLabel = "이전 권";
+    host.showVolumeHintIfPending(reader.book);
+    assertNull(host.volumeHint);
   }
 
   @Test
@@ -344,8 +381,8 @@ public class ReaderFrameTest {
     touch(t2, t2, 0, width * 0.1f, screenHeight * 0.5f);
     assertTrue("long press should arm even while overlay is open", reader.edgeLongPressArmed);
     org.robolectric.shadows.ShadowLooper.idleMainLooper(
-        Reader.LONG_PRESS_VOLUME_MS + 20, java.util.concurrent.TimeUnit.MILLISECONDS);
-    touch(t2, t2 + Reader.LONG_PRESS_VOLUME_MS + 30, 1, width * 0.1f, screenHeight * 0.5f);
+        reader.longPressMs + 20, java.util.concurrent.TimeUnit.MILLISECONDS);
+    touch(t2, t2 + reader.longPressMs + 30, 1, width * 0.1f, screenHeight * 0.5f);
     assertNull("long press should dismiss overlay", host.overlay);
     android.app.AlertDialog nextDlg = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog();
     assertNotNull(nextDlg);
@@ -358,8 +395,8 @@ public class ReaderFrameTest {
     touch(t3, t3, 0, width * 0.9f, screenHeight * 0.5f);
     assertTrue(reader.edgeLongPressArmed);
     org.robolectric.shadows.ShadowLooper.idleMainLooper(
-        Reader.LONG_PRESS_VOLUME_MS + 20, java.util.concurrent.TimeUnit.MILLISECONDS);
-    touch(t3, t3 + Reader.LONG_PRESS_VOLUME_MS + 30, 1, width * 0.9f, screenHeight * 0.5f);
+        reader.longPressMs + 20, java.util.concurrent.TimeUnit.MILLISECONDS);
+    touch(t3, t3 + reader.longPressMs + 30, 1, width * 0.9f, screenHeight * 0.5f);
     android.app.AlertDialog prevDlg = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog();
     assertNotNull(prevDlg);
     assertEquals("탐색 1권", org.robolectric.Shadows.shadowOf(prevDlg).getMessage().toString());

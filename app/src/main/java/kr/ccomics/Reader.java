@@ -190,7 +190,16 @@ final class Reader extends View {
     return true;
   }
 
-  static final long LONG_PRESS_VOLUME_MS = 400L;
+  /** 꾹 누름 판정 시간 선택지(ms). 기본은 600ms — 0.4초는 천천히 탭하는 것까지 꾹 누름으로 잡혀 너무 헤펐다. */
+  static final long[] LONG_PRESS_CHOICES_MS = {400L, 500L, 600L, 800L, 1000L};
+  static final long LONG_PRESS_VOLUME_MS = 600L;
+  long longPressMs = LONG_PRESS_VOLUME_MS;
+
+  static long longPressMs(android.content.SharedPreferences prefs) {
+    long v = prefs.getLong("longPressMs", LONG_PRESS_VOLUME_MS);
+    for (long c : LONG_PRESS_CHOICES_MS) if (c == v) return v;
+    return LONG_PRESS_VOLUME_MS;
+  }
 
   void cancelEdgeLongPress() {
     if (edgeLongPressArmed) {
@@ -242,6 +251,7 @@ final class Reader extends View {
     tapTurn = host.prefs.getBoolean("tapTurn", true);
     swipeTurn = host.prefs.getBoolean("swipeTurn", true);
     longPressVolume = host.prefs.getBoolean("longPressVolume", true);
+    longPressMs = longPressMs(host.prefs);
     tapEffect = host.prefs.getInt("tapEffect", 2);
     brightnessGesture = host.prefs.getBoolean("brightnessGesture", false);
     int legacyIdx = Math.max(0, Math.min(2, host.prefs.getInt("tapWidth", 1)));
@@ -767,7 +777,7 @@ final class Reader extends View {
           && !center(x)) {
         edgeLongPressArmed = true;
         edgeLongPressX = x;
-        host.handler.postDelayed(edgeLongPress, LONG_PRESS_VOLUME_MS);
+        host.handler.postDelayed(edgeLongPress, longPressMs);
       }
     }
     if (skipTouch) return true;

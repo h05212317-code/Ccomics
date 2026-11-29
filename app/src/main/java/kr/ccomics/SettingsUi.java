@@ -984,6 +984,29 @@ final class SettingsUi {
               host.prefs.getBoolean("autoNext", true),
               on -> host.prefs.edit().putBoolean("autoNext", on).apply());
 
+          addSwitchRow(
+              navCard,
+              "권 이동 안내 표시",
+              "다음·이전 권으로 넘어가면 화면 위에 \"다음 권 · 제목\"을 잠깐 띄웁니다",
+              host.prefs.getBoolean("volumeHint", true),
+              on -> host.prefs.edit().putBoolean("volumeHint", on).apply());
+
+          int hintIdx = 0;
+          int hintMs = Main.volumeHintMs(host.prefs);
+          String[] hintLabels = new String[Main.VOLUME_HINT_CHOICES_MS.length];
+          for (int i = 0; i < hintLabels.length; i++) {
+            hintLabels[i] = secondsLabel(Main.VOLUME_HINT_CHOICES_MS[i]);
+            if (Main.VOLUME_HINT_CHOICES_MS[i] == hintMs) hintIdx = i;
+          }
+          addSegmentRow(
+              navCard,
+              "안내 표시 시간",
+              null,
+              hintLabels,
+              hintIdx,
+              idx ->
+                  host.prefs.edit().putInt("volumeHintMs", Main.VOLUME_HINT_CHOICES_MS[idx]).apply());
+
           addActionRow(
               navCard,
               "다음 권 읽기",
@@ -1015,6 +1038,24 @@ final class SettingsUi {
               "longPressVolume",
               true,
               r);
+
+          int lpIdx = 0;
+          long lpMs = Reader.longPressMs(host.prefs);
+          String[] lpLabels = new String[Reader.LONG_PRESS_CHOICES_MS.length];
+          for (int i = 0; i < lpLabels.length; i++) {
+            lpLabels[i] = secondsLabel(Reader.LONG_PRESS_CHOICES_MS[i]);
+            if (Reader.LONG_PRESS_CHOICES_MS[i] == lpMs) lpIdx = i;
+          }
+          addSegmentRow(
+              gestureCard,
+              "꾹 누름 판정 시간",
+              "이 시간 이상 누르고 있어야 권을 이동합니다 · 길수록 덜 민감합니다",
+              lpLabels,
+              lpIdx,
+              idx -> {
+                host.prefs.edit().putLong("longPressMs", Reader.LONG_PRESS_CHOICES_MS[idx]).apply();
+                r.readGestures();
+              });
           addGestureSwitch(gestureCard, "좌우 스와이프로 페이지 넘기기", null, "swipeTurn", true, r);
           addGestureSwitch(gestureCard, "가운데 더블 탭으로 확대·축소", null, "doubleZoom", false, r);
           addGestureSwitch(gestureCard, "두 손가락으로 확대·축소", null, "pinchZoom", true, r);
@@ -1027,6 +1068,11 @@ final class SettingsUi {
               r);
         },
         scrollY);
+  }
+
+  static String secondsLabel(long ms) {
+    if (ms % 1000 == 0) return (ms / 1000) + "초";
+    return String.format(java.util.Locale.KOREA, "%.1f초", ms / 1000.0);
   }
 
   private void addGestureSwitch(

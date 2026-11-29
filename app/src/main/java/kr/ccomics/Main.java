@@ -55,6 +55,18 @@ public final class Main extends Activity {
   LinearLayout root;
   TextView scanBanner;
   LinearLayout readerStatusBar;
+  /** 다음·이전 권으로 넘어간 직후 상단에 잠깐 띄우는 안내(예: "다음 권 · 3권"). */
+  View volumeHint;
+  long volumeHintBookId;
+  String volumeHintLabel = "";
+  static final int[] VOLUME_HINT_CHOICES_MS = {800, 1200, 1800, 2500};
+  static final int VOLUME_HINT_DEFAULT_MS = 1200;
+
+  static int volumeHintMs(SharedPreferences prefs) {
+    int v = prefs.getInt("volumeHintMs", VOLUME_HINT_DEFAULT_MS);
+    for (int c : VOLUME_HINT_CHOICES_MS) if (c == v) return v;
+    return VOLUME_HINT_DEFAULT_MS;
+  }
   TextView readerStatusText;
   GridView grid;
   ListView shelfList;
@@ -4535,8 +4547,15 @@ public final class Main extends Activity {
       DownloadService.detachAutoOpen();
     }
     loadingBook = true;
-    scanMessage = reader != null ? volumeTitle(b) + " 여는 중…" : "책을 여는 중…";
-    updateScanBanner();
+    if (reader != null) {
+      // 읽기 화면에서 휴대폰에 있는 권을 열 때는 순식간에 끝나므로 "~여는 중(취소)" 배너를 띄우지 않는다.
+      // 대신 새 권이 열린 직후 같은 자리에 "다음 권/이전 권" 안내를 띄운다.
+      scanMessage = DownloadService.isRunning() ? DownloadService.currentBanner() : "";
+      hideReaderStatusBanner();
+    } else {
+      scanMessage = "책을 여는 중…";
+      updateScanBanner();
+    }
     openArchiveReady(b, token);
   }
 
@@ -4576,8 +4595,10 @@ public final class Main extends Activity {
                   frame.removeAllViews();
                   reader = new Reader(this, a, b);
                   frame.addView(reader, -1, -1);
+                  volumeHint = null;
                   overlay = topBar = null;
                   immersive();
+                  showVolumeHintIfPending(b);
                   b.pages = a.pages.size();
                   b.opened = System.currentTimeMillis();
                   db.exec(
@@ -4936,6 +4957,96 @@ public final class Main extends Activity {
     return loaded;
   }
 
+  /** 권 이동으로 여는 책에 안내 표시를 예약한 뒤 연다. 실제 표시는 새 Reader가 붙은 직후(openArchiveReady)에 한다. */
+  void openVolume(Library.Book b, String label) {
+    volumeHintBookId = b.id;
+    volumeHintLabel = label;
+    open(b);
+  }
+
+  void showVolumeHintIfPending(Library.Book b) {
+    boolean pending = volumeHintBookId != 0 && volumeHintBookId == b.id;
+    String label = volumeHintLabel;
+    volumeHintBookId = 0;
+    volumeHintLabel = "";
+    if (!pending || !prefs.getBoolean("volumeHint", true)) return;
+    showVolumeHint(label, volumeTitle(b));
+  }
+
+  /** 읽기 화면 상단 가운데에 진행 배너와 같은 모양의 알약을 띄웠다가 서서히 사라지게 한다. */
+  void showVolumeHint(String label, String title) {
+    if (frame == null || reader == null) return;
+    hideVolumeHint();
+    LinearLayout bar = row();
+    bar.setGravity(Gravity.CENTER_VERTICAL);
+    GradientDrawable bgPill = new GradientDrawable();
+    bgPill.setColor(0xe61c211e);
+    bgPill.setCornerRadius(dp(18));
+    bgPill.setStroke(dp(1), 0x33ffffff);
+    bar.setBackground(bgPill);
+    bar.setPadding(dp(16), dp(9), dp(16), dp(9));
+    bar.setElevation(dp(6));
+    TextView head = label(label, 13, 0xfff2f1e9, true);
+    one(head);
+    bar.addView(head);
+    if (title != null && !title.isEmpty()) {
+      TextView dot = label("·", 13, 0x80f2f1e9, true);
+      dot.setPadding(dp(8), 0, dp(8), 0);
+      bar.addView(dot);
+      TextView name = label(title, 13, 0xb3f2f1e9, false);
+      one(name);
+      name.setMaxWidth(dp(240));
+      bar.addView(name);
+    }
+    int safeTop = 0;
+    WindowInsetsCompat wi = ViewCompat.getRootWindowInsets(frame);
+    if (wi != null) {
+      Insets safe =
+          Insets.max(
+              wi.getInsets(
+                  WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()),
+              wi.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.systemBars()));
+      safeTop = safe.top;
+    }
+    FrameLayout.LayoutParams lp =
+        new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+    lp.topMargin = Math.max(dp(18), safeTop + dp(10));
+    lp.leftMargin = dp(16);
+    lp.rightMargin = dp(16);
+    frame.addView(bar, lp);
+    volumeHint = bar;
+    bar.setAlpha(0f);
+    bar.setTranslationY(-dp(8));
+    int holdMs = volumeHintMs(prefs);
+    bar.animate()
+        .alpha(1f)
+        .translationY(0f)
+        .setDuration(180)
+        .setInterpolator(new DecelerateInterpolator())
+        .withEndAction(
+            () ->
+                bar.animate()
+                    .alpha(0f)
+                    .translationY(-dp(6))
+                    .setStartDelay(holdMs)
+                    .setDuration(260)
+                    .setInterpolator(new AccelerateDecelerateInterpolator())
+                    .withEndAction(
+                        () -> {
+                          if (volumeHint == bar) hideVolumeHint();
+                        }))
+        .start();
+  }
+
+  void hideVolumeHint() {
+    if (volumeHint != null) {
+      volumeHint.animate().cancel();
+      if (volumeHint.getParent() instanceof ViewGroup)
+        ((ViewGroup) volumeHint.getParent()).removeView(volumeHint);
+      volumeHint = null;
+    }
+  }
+
   void nextVolume() {
     if (reader == null) return;
     List<Library.Book> group = seriesVolumesForReader(reader.book);
@@ -4947,12 +5058,12 @@ public final class Main extends Activity {
           updateScanBanner();
           return;
         }
-        if (prefs.getBoolean("autoNext", true)) open(next);
+        if (prefs.getBoolean("autoNext", true)) openVolume(next, "다음 권");
         else
           dialog()
               .setTitle("다음 권 읽기")
               .setMessage(next.title)
-              .setPositiveButton("열기", (d, w) -> open(next))
+              .setPositiveButton("열기", (d, w) -> openVolume(next, "다음 권"))
               .setNegativeButton("취소", null)
               .show();
         return;
@@ -4971,12 +5082,12 @@ public final class Main extends Activity {
           updateScanBanner();
           return;
         }
-        if (prefs.getBoolean("autoNext", true)) open(prev);
+        if (prefs.getBoolean("autoNext", true)) openVolume(prev, "이전 권");
         else
           dialog()
               .setTitle("이전 권 읽기")
               .setMessage(prev.title)
-              .setPositiveButton("열기", (d, w) -> open(prev))
+              .setPositiveButton("열기", (d, w) -> openVolume(prev, "이전 권"))
               .setNegativeButton("취소", null)
               .show();
         return;
@@ -4990,6 +5101,8 @@ public final class Main extends Activity {
     requestId++;
     DownloadService.detachAutoOpen();
     hideReaderStatusBanner();
+    hideVolumeHint();
+    volumeHintBookId = 0;
     boolean bgDownloading = DownloadService.isRunning();
     loadingBook = bgDownloading;
     if (!bgDownloading) {
