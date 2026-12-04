@@ -1021,4 +1021,178 @@ public class ReaderFrameTest {
     assertNull(host.touchZoneOverlay);
     assertSame(reader, host.reader);
   }
+
+  private byte[] pngBytes(int w, int h, int color) {
+    Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+    bmp.eraseColor(color);
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    bmp.compress(Bitmap.CompressFormat.PNG, 100, out);
+    bmp.recycle();
+    return out.toByteArray();
+  }
+
+  @Test
+  @Config(qualifiers = "w720dp-h600dp")
+  public void titleTapTogglesImageInfoPersistsAndSplitsByReadingDirection() throws Exception {
+    File file = new File(host.getCacheDir(), "image-info-test.zip");
+    try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(file))) {
+      byte[][] imgs = {
+        pngBytes(120, 180, Color.RED),
+        pngBytes(140, 200, Color.GREEN),
+        pngBytes(240, 160, Color.BLUE),
+        pngBytes(110, 170, Color.YELLOW),
+      };
+      String[] names = {"vol01/001.png", "vol01/002.png", "vol01/003.png", "vol01/004.png"};
+      for (int i = 0; i < imgs.length; i++) {
+        out.putNextEntry(new ZipEntry(names[i]));
+        out.write(imgs[i]);
+        out.closeEntry();
+      }
+    }
+    Archive archive = new Archive(host, Uri.fromFile(file).toString(), null);
+    // 실제 decode 호출을 통해 Archive.pageMeta에 원본 해상도가 캐시되는지 함께 검증한다.
+    Bitmap b0 = archive.decode(0, 800, 1200);
+    Bitmap b1 = archive.decode(1, 800, 1200);
+    Bitmap b2 = archive.decode(2, 800, 1200);
+    Bitmap b3 = archive.decode(3, 800, 1200);
+    Reader r = new Reader(host, archive, host.db.get(1));
+    try {
+      r.checked = r.count();
+      r.solo = false;
+      r.mode = 2; // 두 페이지 보기
+      r.rtl = true; // 우→좌
+      r.landscape.set(2); // 3쪽은 가로 양면 이미지
+      host.reader = r;
+      host.frame = new android.widget.FrameLayout(host);
+      host.frame.addView(r, -1, -1);
+      int w = host.dp(720), h = host.dp(600);
+      Runnable relayout =
+          () -> {
+            host.frame.measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(w, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(h, android.view.View.MeasureSpec.EXACTLY));
+            host.frame.layout(0, 0, w, h);
+          };
+      relayout.run();
+      r.pageDecoded(0, b0);
+      r.pageDecoded(1, b1);
+      r.pageDecoded(2, b2);
+      r.pageDecoded(3, b3);
+
+      // 1. 기본값 OFF: 메뉴 열었을 때 이미지 정보는 숨겨져 있다.
+      host.prefs.edit().remove(Main.PREF_READER_IMAGE_INFO).apply();
+      host.toggleReaderMenu();
+      assertFalse(host.isReaderImageInfoEnabled());
+      assertEquals(android.view.View.GONE, host.readerInlineInfoHost.getVisibility());
+      assertEquals(android.view.View.GONE, host.readerStackedInfoHost.getVisibility());
+
+      // 2. 상단 제목 터치 → ON + 기억 + 제목과 읽기방향 사이에 인라인 배치
+      host.readerTitleSlot.performClick();
+      relayout.run();
+      assertTrue(host.isReaderImageInfoEnabled());
+      assertTrue(host.prefs.getBoolean(Main.PREF_READER_IMAGE_INFO, false));
+      assertEquals(android.view.View.VISIBLE, host.readerInlineInfoHost.getVisibility());
+      assertEquals(android.view.View.GONE, host.readerStackedInfoHost.getVisibility());
+      assertEquals(android.view.View.VISIBLE, host.readerInfoSplit.getVisibility());
+      assertEquals(android.view.View.GONE, host.readerInfoSingle.getVisibility());
+      // 제목 → 인라인 정보 → 읽기 방향 순서 및 겹침 없음 확인
+      assertTrue(host.readerTitleSlot.getRight() <= host.readerInlineInfoHost.getLeft());
+      assertTrue(host.readerInlineInfoHost.getRight() <= host.directionButton.getLeft());
+      assertTrue(host.readerInlineInfoHost.getWidth() > host.dp(200));
+
+      // 3. 우→좌(RTL): 우측 = 앞페이지(1p, 001.png, 120×180), 좌측 = 뒷페이지(2p, 002.png, 140×200)
+      assertEquals("1p", host.readerInfoRightBadge.getText().toString());
+      assertEquals("001.png", host.readerInfoRightName.getText().toString());
+      assertTrue(host.readerInfoRightMeta.getText().toString().contains("120×180"));
+      assertEquals("2p", host.readerInfoLeftBadge.getText().toString());
+      assertEquals("002.png", host.readerInfoLeftName.getText().toString());
+      assertTrue(host.readerInfoLeftMeta.getText().toString().contains("140×200"));
+
+      // 4. 좌→우(LTR)로 방향 전환 시 좌측 = 앞페이지(1p), 우측 = 뒷페이지(2p)로 즉시 반전
+      r.saveDirection(false, false);
+      assertEquals("1p", host.readerInfoLeftBadge.getText().toString());
+      assertEquals("001.png", host.readerInfoLeftName.getText().toString());
+      assertTrue(host.readerInfoLeftMeta.getText().toString().contains("120×180"));
+      assertEquals("2p", host.readerInfoRightBadge.getText().toString());
+      assertEquals("002.png", host.readerInfoRightName.getText().toString());
+      assertTrue(host.readerInfoRightMeta.getText().toString().contains("140×200"));
+
+      // 5. 메뉴 닫고 다시 열어도 ON 상태가 기억되어 그대로 표시된다.
+      host.toggleReaderMenu();
+      assertNull(host.overlay);
+      host.toggleReaderMenu();
+      assertNotNull(host.overlay);
+      assertEquals(android.view.View.VISIBLE, host.readerInlineInfoHost.getVisibility());
+      assertEquals("1p", host.readerInfoLeftBadge.getText().toString());
+      assertEquals("2p", host.readerInfoRightBadge.getText().toString());
+
+      // 6. 가로 양면 단일 페이지(3쪽): 가운데 단일 카드로 표시 + 양면 표기
+      r.seek(2);
+      assertEquals(android.view.View.GONE, host.readerInfoSplit.getVisibility());
+      assertEquals(android.view.View.VISIBLE, host.readerInfoSingle.getVisibility());
+      assertEquals("3p", host.readerInfoSingleBadge.getText().toString());
+      assertEquals("003.png", host.readerInfoSingleName.getText().toString());
+      assertTrue(host.readerInfoSingleMeta.getText().toString().contains("240×160"));
+      assertTrue(host.readerInfoSingleMeta.getText().toString().contains("양면"));
+
+      // 7. 마지막 홀수 단면 페이지(4쪽): 2페이지 보기에서 방향에 맞는 한쪽에만 표시
+      r.seek(3);
+      assertEquals(android.view.View.VISIBLE, host.readerInfoSplit.getVisibility());
+      // 현재 LTR이므로 좌측=4p, 우측=빈 칸(—)
+      assertEquals("4p", host.readerInfoLeftBadge.getText().toString());
+      assertEquals(android.view.View.VISIBLE, host.readerInfoRightEmpty.getVisibility());
+      // RTL로 전환하면 우측=4p, 좌측=빈 칸(—)
+      r.saveDirection(true, false);
+      assertEquals("4p", host.readerInfoRightBadge.getText().toString());
+      assertEquals(android.view.View.VISIBLE, host.readerInfoLeftEmpty.getVisibility());
+
+      // 8. 제목을 다시 터치 → OFF + 기억 + 원래 레이아웃 복귀
+      host.readerTitleSlot.performClick();
+      assertFalse(host.isReaderImageInfoEnabled());
+      assertFalse(host.prefs.getBoolean(Main.PREF_READER_IMAGE_INFO, true));
+      assertEquals(android.view.View.GONE, host.readerInlineInfoHost.getVisibility());
+      assertEquals(android.view.View.GONE, host.readerStackedInfoHost.getVisibility());
+      assertEquals(
+          1f,
+          ((android.widget.LinearLayout.LayoutParams) host.readerTitleSlot.getLayoutParams()).weight,
+          0.01f);
+    } finally {
+      r.close();
+      r.io.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS);
+      host.reader = null;
+    }
+  }
+
+  @Test
+  @Config(qualifiers = "w360dp-h740dp")
+  public void narrowPortraitStacksImageInfoWithoutCramming() {
+    host.reader = reader;
+    reader.mode = 1;
+    reader.rtl = true;
+    host.frame = new android.widget.FrameLayout(host);
+    host.frame.addView(reader, -1, -1);
+    int w = host.dp(360), h = host.dp(740);
+    host.frame.measure(
+        android.view.View.MeasureSpec.makeMeasureSpec(w, android.view.View.MeasureSpec.EXACTLY),
+        android.view.View.MeasureSpec.makeMeasureSpec(h, android.view.View.MeasureSpec.EXACTLY));
+    host.frame.layout(0, 0, w, h);
+
+    host.prefs.edit().putBoolean(Main.PREF_READER_IMAGE_INFO, true).apply();
+    host.toggleReaderMenu();
+    host.frame.measure(
+        android.view.View.MeasureSpec.makeMeasureSpec(w, android.view.View.MeasureSpec.EXACTLY),
+        android.view.View.MeasureSpec.makeMeasureSpec(h, android.view.View.MeasureSpec.EXACTLY));
+    host.frame.layout(0, 0, w, h);
+
+    // 좁은 세로 화면에서는 제목과 읽기방향 사이에 억지로 우겨넣지 않고 하단 전용 행으로 깔끔히 배치한다.
+    assertEquals(android.view.View.GONE, host.readerInlineInfoHost.getVisibility());
+    assertEquals(android.view.View.VISIBLE, host.readerStackedInfoHost.getVisibility());
+    assertEquals(
+        1f,
+        ((android.widget.LinearLayout.LayoutParams) host.readerTitleSlot.getLayoutParams()).weight,
+        0.01f);
+    assertTrue(host.readerStackedInfoHost.getWidth() > host.dp(300));
+    assertEquals("1p", host.readerInfoSingleBadge.getText().toString());
+    assertEquals("0.png", host.readerInfoSingleName.getText().toString());
+  }
 }

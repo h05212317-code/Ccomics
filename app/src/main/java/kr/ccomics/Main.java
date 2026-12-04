@@ -73,6 +73,19 @@ public final class Main extends Activity {
   StarSectionAdapter sectionAdapter;
   Reader reader;
   View overlay, topBar;
+  View readerTitleSlot;
+  TextView readerTitleText;
+  FrameLayout readerInlineInfoHost, readerStackedInfoHost;
+  View readerInfoCard;
+  LinearLayout readerInfoSplit, readerInfoSingle;
+  View readerInfoDivider;
+  View readerInfoLeftLine1, readerInfoRightLine1;
+  TextView readerInfoLeftBadge, readerInfoLeftName, readerInfoLeftMeta, readerInfoLeftEmpty;
+  TextView readerInfoRightBadge, readerInfoRightName, readerInfoRightMeta, readerInfoRightEmpty;
+  TextView readerInfoSingleBadge, readerInfoSingleName, readerInfoSingleMeta;
+  boolean readerInfoSplitMode;
+  static final String PREF_READER_IMAGE_INFO = "readerImageInfo";
+  static final int READER_INFO_INLINE_MIN_DP = 560;
   TextView indicator;
   SeekBar seek;
   List<Library.Book> books = new ArrayList<>();
@@ -4596,7 +4609,7 @@ public final class Main extends Activity {
                   reader = new Reader(this, a, b);
                   frame.addView(reader, -1, -1);
                   volumeHint = null;
-                  overlay = topBar = null;
+                  clearReaderMenuRefs();
                   immersive();
                   showVolumeHintIfPending(b);
                   b.pages = a.pages.size();
@@ -4676,32 +4689,490 @@ public final class Main extends Activity {
     }
   }
 
+  void clearReaderMenuRefs() {
+    overlay = topBar = null;
+    readerTitleSlot = null;
+    readerTitleText = null;
+    readerInlineInfoHost = null;
+    readerStackedInfoHost = null;
+    readerInfoCard = null;
+    readerInfoSplit = null;
+    readerInfoSingle = null;
+    readerInfoDivider = null;
+    readerInfoLeftLine1 = null;
+    readerInfoRightLine1 = null;
+    readerInfoLeftBadge = null;
+    readerInfoLeftName = null;
+    readerInfoLeftMeta = null;
+    readerInfoLeftEmpty = null;
+    readerInfoRightBadge = null;
+    readerInfoRightName = null;
+    readerInfoRightMeta = null;
+    readerInfoRightEmpty = null;
+    readerInfoSingleBadge = null;
+    readerInfoSingleName = null;
+    readerInfoSingleMeta = null;
+    readerInfoSplitMode = false;
+  }
+
+  boolean isReaderImageInfoEnabled() {
+    return prefs != null && prefs.getBoolean(PREF_READER_IMAGE_INFO, false);
+  }
+
+  int readerAvailableWidthDp() {
+    float density = getResources().getDisplayMetrics().density;
+    if (frame != null && frame.getWidth() > 0 && density > 0f) {
+      return Math.round(frame.getWidth() / density);
+    }
+    return getResources().getConfiguration().screenWidthDp;
+  }
+
+  boolean useInlineReaderImageInfo() {
+    return readerAvailableWidthDp() >= READER_INFO_INLINE_MIN_DP;
+  }
+
+  static final class ImageInfoLayout {
+    final boolean split;
+    final int leftPage;
+    final int rightPage;
+    final int singlePage;
+    /** 2쪽 분할 시 어느 쪽이 앞페이지(더 이른 페이지)인지: true=우측(우→좌), false=좌측(좌→우). */
+    final boolean frontOnRight;
+
+    ImageInfoLayout(
+        boolean split, int leftPage, int rightPage, int singlePage, boolean frontOnRight) {
+      this.split = split;
+      this.leftPage = leftPage;
+      this.rightPage = rightPage;
+      this.singlePage = singlePage;
+      this.frontOnRight = frontOnRight;
+    }
+  }
+
+  /**
+   * 현재 펼쳐진 페이지(spread)와 읽기 방향(rtl)에 맞춰 이미지 정보 배치 슬롯을 결정한다.
+   * - 우→좌(rtl=true): 우측이 앞페이지(spread[0]), 좌측이 뒷페이지(spread[1])
+   * - 좌→우(rtl=false): 좌측이 앞페이지(spread[0]), 우측이 뒷페이지(spread[1])
+   */
+  static ImageInfoLayout resolveImageInfoLayout(int[] spread, boolean rtl, boolean dualHalf) {
+    if (spread == null || spread.length == 0) return new ImageInfoLayout(false, -1, -1, -1, rtl);
+    if (spread.length >= 2) {
+      int front = spread[0];
+      int back = spread[1];
+      return rtl
+          ? new ImageInfoLayout(true, back, front, -1, true)
+          : new ImageInfoLayout(true, front, back, -1, false);
+    }
+    int only = spread[0];
+    if (dualHalf) {
+      return rtl
+          ? new ImageInfoLayout(true, -1, only, -1, true)
+          : new ImageInfoLayout(true, only, -1, -1, false);
+    }
+    return new ImageInfoLayout(false, -1, -1, only, rtl);
+  }
+
+  static String formatImageDetail(Archive.PageMeta meta, boolean wideSpread) {
+    if (meta == null) return "";
+    StringBuilder sb = new StringBuilder();
+    if (meta.hasDimensions()) sb.append(meta.width).append('×').append(meta.height);
+    if (meta.bytes > 0) {
+      if (sb.length() > 0) sb.append(" · ");
+      sb.append(RemoteBooks.formatSize(meta.bytes));
+    }
+    String ext = Archive.extensionFormat(meta.name);
+    if (meta.format != null && !meta.format.isEmpty() && !meta.format.equals(ext)) {
+      if (sb.length() > 0) sb.append(" · ");
+      sb.append(meta.format);
+    }
+    if (wideSpread) {
+      if (sb.length() > 0) sb.append(" · ");
+      sb.append("양면");
+    }
+    return sb.toString();
+  }
+
+  private GradientDrawable readerInfoBadgeBg(boolean front) {
+    GradientDrawable d = new GradientDrawable();
+    d.setCornerRadius(dp(5));
+    d.setColor(front ? 0x26a6c8af : 0x1cffffff);
+    return d;
+  }
+
+  private TextView makeReaderInfoBadge() {
+    TextView badge = new TextView(this);
+    badge.setTextSize(10f);
+    badge.setIncludeFontPadding(false);
+    badge.setTypeface(Typeface.create("sans-serif-medium", 0));
+    badge.setSingleLine();
+    badge.setPadding(dp(5), dp(1.5f), dp(5), dp(1.5f));
+    return badge;
+  }
+
+  private TextView makeReaderInfoName(int gravity) {
+    TextView name = new TextView(this);
+    name.setTextSize(11.5f);
+    name.setTextColor(0xfff2f1e9);
+    name.setIncludeFontPadding(false);
+    name.setTypeface(Typeface.create("sans-serif-medium", 0));
+    name.setSingleLine();
+    name.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+    name.setGravity(gravity);
+    return name;
+  }
+
+  private TextView makeReaderInfoMeta(int gravity) {
+    TextView meta = new TextView(this);
+    meta.setTextSize(10.5f);
+    meta.setTextColor(0xa6f2f1e9);
+    meta.setIncludeFontPadding(false);
+    meta.setSingleLine();
+    meta.setEllipsize(TextUtils.TruncateAt.END);
+    meta.setGravity(gravity);
+    return meta;
+  }
+
+  private View buildReaderImageInfoCard() {
+    FrameLayout card =
+        new FrameLayout(this) {
+          @Override
+          protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int maxPx = dp(readerInfoSplitMode ? 560 : 380);
+            int mode = MeasureSpec.getMode(widthMeasureSpec);
+            int size = MeasureSpec.getSize(widthMeasureSpec);
+            if (mode != MeasureSpec.UNSPECIFIED && size > maxPx) {
+              widthMeasureSpec = MeasureSpec.makeMeasureSpec(maxPx, mode);
+            }
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+          }
+        };
+    card.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+    GradientDrawable bgCard = new GradientDrawable();
+    bgCard.setColor(0x16ffffff);
+    bgCard.setCornerRadius(dp(11));
+    bgCard.setStroke(dp(1), 0x24ffffff);
+    card.setBackground(bgCard);
+    card.setPadding(dp(10), dp(4.5f), dp(10), dp(4.5f));
+
+    // 1. 2페이지 책 펼침 분할 뷰 (좌 | 우 50:50 대칭 배치)
+    LinearLayout split = new LinearLayout(this);
+    split.setOrientation(LinearLayout.HORIZONTAL);
+    split.setGravity(Gravity.CENTER_VERTICAL);
+    split.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+
+    // 좌측 페이지 슬롯 (바깥쪽 왼쪽에 페이지 배지, 안쪽으로 파일명/상세)
+    LinearLayout leftCol = col();
+    leftCol.setPadding(0, 0, dp(9), 0);
+    leftCol.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+    LinearLayout leftLine1 = row();
+    leftLine1.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+    leftLine1.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+    readerInfoLeftBadge = makeReaderInfoBadge();
+    LinearLayout.LayoutParams lbLp = new LinearLayout.LayoutParams(-2, -2);
+    lbLp.rightMargin = dp(6);
+    leftLine1.addView(readerInfoLeftBadge, lbLp);
+    readerInfoLeftName = makeReaderInfoName(Gravity.START);
+    leftLine1.addView(readerInfoLeftName, new LinearLayout.LayoutParams(0, -2, 1f));
+    leftCol.addView(leftLine1, -1, -2);
+    readerInfoLeftMeta = makeReaderInfoMeta(Gravity.START);
+    LinearLayout.LayoutParams lmLp = new LinearLayout.LayoutParams(-1, -2);
+    lmLp.topMargin = dp(2);
+    leftCol.addView(readerInfoLeftMeta, lmLp);
+    readerInfoLeftEmpty = label("—", 11, 0x44f2f1e9, false);
+    readerInfoLeftEmpty.setGravity(Gravity.CENTER);
+    readerInfoLeftEmpty.setVisibility(View.GONE);
+    leftCol.addView(readerInfoLeftEmpty, -1, -2);
+    readerInfoLeftLine1 = leftLine1;
+    split.addView(leftCol, new LinearLayout.LayoutParams(0, -2, 1f));
+
+    // 가운데 책 접힘선 디바이더
+    readerInfoDivider = new View(this);
+    readerInfoDivider.setBackgroundColor(0x2cffffff);
+    split.addView(readerInfoDivider, new LinearLayout.LayoutParams(dp(1), dp(22)));
+
+    // 우측 페이지 슬롯 (바깥쪽 오른쪽에 페이지 배지, 안쪽으로 파일명/상세 — 실제 책 여백 대칭)
+    LinearLayout rightCol = col();
+    rightCol.setPadding(dp(9), 0, 0, 0);
+    rightCol.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+    LinearLayout rightLine1 = row();
+    rightLine1.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+    rightLine1.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
+    readerInfoRightName = makeReaderInfoName(Gravity.END);
+    rightLine1.addView(readerInfoRightName, new LinearLayout.LayoutParams(0, -2, 1f));
+    readerInfoRightBadge = makeReaderInfoBadge();
+    LinearLayout.LayoutParams rbLp = new LinearLayout.LayoutParams(-2, -2);
+    rbLp.leftMargin = dp(6);
+    rightLine1.addView(readerInfoRightBadge, rbLp);
+    rightCol.addView(rightLine1, -1, -2);
+    readerInfoRightMeta = makeReaderInfoMeta(Gravity.END);
+    LinearLayout.LayoutParams rmLp = new LinearLayout.LayoutParams(-1, -2);
+    rmLp.topMargin = dp(2);
+    rightCol.addView(readerInfoRightMeta, rmLp);
+    readerInfoRightEmpty = label("—", 11, 0x44f2f1e9, false);
+    readerInfoRightEmpty.setGravity(Gravity.CENTER);
+    readerInfoRightEmpty.setVisibility(View.GONE);
+    rightCol.addView(readerInfoRightEmpty, -1, -2);
+    readerInfoRightLine1 = rightLine1;
+    split.addView(rightCol, new LinearLayout.LayoutParams(0, -2, 1f));
+
+    readerInfoSplit = split;
+    card.addView(split, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
+
+    // 2. 단면/양면 단일 이미지 뷰 (가운데 정렬)
+    LinearLayout single = col();
+    single.setGravity(Gravity.CENTER_HORIZONTAL);
+    LinearLayout singleLine1 = row();
+    singleLine1.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+    singleLine1.setGravity(Gravity.CENTER);
+    readerInfoSingleBadge = makeReaderInfoBadge();
+    LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(-2, -2);
+    sbLp.rightMargin = dp(6);
+    singleLine1.addView(readerInfoSingleBadge, sbLp);
+    readerInfoSingleName = makeReaderInfoName(Gravity.CENTER_HORIZONTAL);
+    singleLine1.addView(readerInfoSingleName, new LinearLayout.LayoutParams(-2, -2));
+    single.addView(singleLine1, -2, -2);
+    readerInfoSingleMeta = makeReaderInfoMeta(Gravity.CENTER_HORIZONTAL);
+    LinearLayout.LayoutParams smLp = new LinearLayout.LayoutParams(-2, -2);
+    smLp.topMargin = dp(2);
+    single.addView(readerInfoSingleMeta, smLp);
+
+    readerInfoSingle = single;
+    card.addView(single, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
+
+    return card;
+  }
+
+  private void bindSplitSlot(
+      int pageIdx,
+      boolean isFront,
+      View line1,
+      TextView badge,
+      TextView name,
+      TextView metaView,
+      TextView emptyView) {
+    if (pageIdx < 0 || reader == null) {
+      line1.setVisibility(View.GONE);
+      metaView.setVisibility(View.GONE);
+      emptyView.setVisibility(View.VISIBLE);
+      return;
+    }
+    Archive.PageMeta meta = reader.pageInfo(pageIdx);
+    line1.setVisibility(View.VISIBLE);
+    emptyView.setVisibility(View.GONE);
+    badge.setText((pageIdx + 1) + "p");
+    badge.setTextColor(isFront ? 0xffa6c8af : 0xd8f2f1e9);
+    badge.setBackground(readerInfoBadgeBg(isFront));
+    name.setText(meta.name);
+    String detail = formatImageDetail(meta, false);
+    if (detail.isEmpty()) {
+      metaView.setVisibility(View.GONE);
+    } else {
+      metaView.setText(detail);
+      metaView.setVisibility(View.VISIBLE);
+    }
+  }
+
+  void toggleReaderImageInfo() {
+    if (reader == null || overlay == null || prefs == null) return;
+    boolean next = !isReaderImageInfoEnabled();
+    prefs.edit().putBoolean(PREF_READER_IMAGE_INFO, next).apply();
+    if (readerTitleSlot != null) {
+      readerTitleSlot.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+    }
+    syncReaderImageInfoLayout(next);
+    if (next) updateReaderImageInfo();
+  }
+
+  void syncReaderImageInfoLayout(boolean animateReveal) {
+    if (overlay == null || readerTitleSlot == null || readerTitleText == null || readerInfoCard == null)
+      return;
+    boolean show = isReaderImageInfoEnabled();
+    boolean inline = useInlineReaderImageInfo();
+    String bookTitle = reader != null ? volumeTitle(reader.book) : "";
+    readerTitleSlot.setContentDescription(
+        bookTitle + (show ? " · 이미지 정보 숨기기" : " · 이미지 정보 보기"));
+
+    LinearLayout.LayoutParams titleLp =
+        (LinearLayout.LayoutParams) readerTitleSlot.getLayoutParams();
+    if (show && inline) {
+      titleLp.width = LinearLayout.LayoutParams.WRAP_CONTENT;
+      titleLp.weight = 0f;
+      int wDp = readerAvailableWidthDp();
+      int maxTitleDp = Math.max(104, Math.min(220, Math.round(wDp * 0.22f)));
+      readerTitleText.setMaxWidth(dp(maxTitleDp));
+    } else {
+      titleLp.width = 0;
+      titleLp.weight = 1f;
+      readerTitleText.setMaxWidth(Integer.MAX_VALUE);
+    }
+    readerTitleSlot.setLayoutParams(titleLp);
+
+    if (!show) {
+      readerInfoCard.animate().cancel();
+      readerInlineInfoHost.setVisibility(View.GONE);
+      readerStackedInfoHost.setVisibility(View.GONE);
+      return;
+    }
+
+    FrameLayout targetHost = inline ? readerInlineInfoHost : readerStackedInfoHost;
+    FrameLayout otherHost = inline ? readerStackedInfoHost : readerInlineInfoHost;
+    otherHost.setVisibility(View.GONE);
+    if (readerInfoCard.getParent() != targetHost) {
+      if (readerInfoCard.getParent() instanceof ViewGroup) {
+        ((ViewGroup) readerInfoCard.getParent()).removeView(readerInfoCard);
+      }
+      targetHost.addView(
+          readerInfoCard,
+          new FrameLayout.LayoutParams(
+              FrameLayout.LayoutParams.MATCH_PARENT,
+              FrameLayout.LayoutParams.WRAP_CONTENT,
+              Gravity.CENTER));
+    }
+    targetHost.setVisibility(View.VISIBLE);
+    if (animateReveal) {
+      readerInfoCard.animate().cancel();
+      readerInfoCard.setAlpha(0f);
+      readerInfoCard.setTranslationY(-dp(3));
+      readerInfoCard
+          .animate()
+          .alpha(1f)
+          .translationY(0f)
+          .setDuration(150)
+          .setInterpolator(new DecelerateInterpolator())
+          .start();
+    } else {
+      readerInfoCard.setAlpha(1f);
+      readerInfoCard.setTranslationY(0f);
+    }
+  }
+
+  void updateReaderImageInfo() {
+    if (reader == null || overlay == null || readerInfoCard == null || !isReaderImageInfoEnabled())
+      return;
+    int[] s = reader.spread(reader.page);
+    boolean dualHalf = reader.isDualHalfSingle(s);
+    ImageInfoLayout layout = resolveImageInfoLayout(s, reader.rtl, dualHalf);
+    readerInfoSplitMode = layout.split;
+    if (layout.split) {
+      readerInfoSplit.setVisibility(View.VISIBLE);
+      readerInfoSingle.setVisibility(View.GONE);
+      bindSplitSlot(
+          layout.leftPage,
+          !layout.frontOnRight,
+          readerInfoLeftLine1,
+          readerInfoLeftBadge,
+          readerInfoLeftName,
+          readerInfoLeftMeta,
+          readerInfoLeftEmpty);
+      bindSplitSlot(
+          layout.rightPage,
+          layout.frontOnRight,
+          readerInfoRightLine1,
+          readerInfoRightBadge,
+          readerInfoRightName,
+          readerInfoRightMeta,
+          readerInfoRightEmpty);
+    } else if (layout.singlePage >= 0) {
+      readerInfoSplit.setVisibility(View.GONE);
+      readerInfoSingle.setVisibility(View.VISIBLE);
+      int p = layout.singlePage;
+      Archive.PageMeta meta = reader.pageInfo(p);
+      boolean wideSpread = reader.dual() && reader.landscape.get(p);
+      readerInfoSingleBadge.setText((p + 1) + "p");
+      readerInfoSingleBadge.setTextColor(0xffa6c8af);
+      readerInfoSingleBadge.setBackground(readerInfoBadgeBg(true));
+      readerInfoSingleName.setText(meta.name);
+      String detail = formatImageDetail(meta, wideSpread);
+      if (detail.isEmpty()) {
+        readerInfoSingleMeta.setVisibility(View.GONE);
+      } else {
+        readerInfoSingleMeta.setText(detail);
+        readerInfoSingleMeta.setVisibility(View.VISIBLE);
+      }
+    }
+    boolean inline = useInlineReaderImageInfo();
+    readerInfoCard.setMinimumWidth(inline && !layout.split ? dp(180) : 0);
+    if (readerInfoCard.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+      FrameLayout.LayoutParams clp = (FrameLayout.LayoutParams) readerInfoCard.getLayoutParams();
+      int targetW =
+          (inline && !layout.split)
+              ? FrameLayout.LayoutParams.WRAP_CONTENT
+              : FrameLayout.LayoutParams.MATCH_PARENT;
+      if (clp.width != targetW) {
+        clp.width = targetW;
+        readerInfoCard.setLayoutParams(clp);
+      }
+    }
+    readerInfoCard.requestLayout();
+  }
+
+  void refreshReaderImageInfo() {
+    if (reader != null && overlay != null && isReaderImageInfoEnabled()) {
+      updateReaderImageInfo();
+    }
+  }
+
   void toggleReaderMenu() {
     if (reader == null) return;
     if (overlay != null) {
       frame.removeView(overlay);
       frame.removeView(topBar);
-      overlay = topBar = null;
+      clearReaderMenuRefs();
       immersive();
       return;
     }
     readerImmersive = false;
     int fg = 0xfff6f7f4;
-    LinearLayout top = row();
-    top.setClickable(true);
-    top.setBackgroundColor(0xee202421);
-    pad(top, 6, 2);
-    icon(top, "back", "서재로", fg, this::leaveReader);
+    LinearLayout topWrap = col();
+    topWrap.setClickable(true);
+    topWrap.setBackgroundColor(0xee202421);
+    pad(topWrap, 6, 2);
+
+    LinearLayout mainRow = row();
+    mainRow.setMinimumHeight(dp(46));
+    icon(mainRow, "back", "서재로", fg, this::leaveReader);
+
+    LinearLayout titleSlot = row();
+    titleSlot.setMinimumHeight(dp(44));
+    titleSlot.setPadding(dp(6), dp(2), dp(8), dp(2));
+    titleSlot.setClickable(true);
+    titleSlot.setFocusable(true);
+    android.util.TypedValue ripple = new android.util.TypedValue();
+    if (getTheme().resolveAttribute(android.R.attr.selectableItemBackground, ripple, true)) {
+      titleSlot.setBackgroundResource(ripple.resourceId);
+    }
     TextView title = label(volumeTitle(reader.book), 16, fg, true);
     one(title);
-    weight(top, title);
+    titleSlot.addView(title, new LinearLayout.LayoutParams(-2, -2));
+    titleSlot.setOnClickListener(v -> toggleReaderImageInfo());
+    weight(mainRow, titleSlot);
+    readerTitleSlot = titleSlot;
+    readerTitleText = title;
+
+    readerInlineInfoHost = new FrameLayout(this);
+    readerInlineInfoHost.setVisibility(View.GONE);
+    LinearLayout.LayoutParams inlineLp = new LinearLayout.LayoutParams(0, -2, 1f);
+    inlineLp.leftMargin = dp(8);
+    inlineLp.rightMargin = dp(8);
+    mainRow.addView(readerInlineInfoHost, inlineLp);
+
     directionButton = action("", this::pickDirection);
     directionButton.setTextColor(fg);
-    top.addView(directionButton);
-    icon(top, "more", "읽기 설정", fg, this::readerSettings);
-    topBar = top;
-    insetMenu(top, true);
-    frame.addView(top, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
+    mainRow.addView(directionButton);
+    icon(mainRow, "more", "읽기 설정", fg, this::readerSettings);
+    topWrap.addView(mainRow, -1, -2);
+
+    readerStackedInfoHost = new FrameLayout(this);
+    readerStackedInfoHost.setVisibility(View.GONE);
+    LinearLayout.LayoutParams stackedLp = new LinearLayout.LayoutParams(-1, -2);
+    stackedLp.setMargins(dp(8), dp(2), dp(8), dp(6));
+    topWrap.addView(readerStackedInfoHost, stackedLp);
+
+    readerInfoCard = buildReaderImageInfoCard();
+
+    topBar = topWrap;
+    insetMenu(topWrap, true);
+    frame.addView(topWrap, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
     LinearLayout bottom = row();
     bottom.setClickable(true);
     bottom.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
@@ -4775,6 +5246,8 @@ public final class Main extends Activity {
     seek.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
     seek.setScaleX(reader.rtl ? -1f : 1f);
     seek.setProgress(reader.page);
+    syncReaderImageInfoLayout(false);
+    updateReaderImageInfo();
   }
 
   TextView directionButton;
@@ -5115,7 +5588,7 @@ public final class Main extends Activity {
     String closedGrp = reader.book.grp;
     reader.close();
     reader = null;
-    overlay = topBar = null;
+    clearReaderMenuRefs();
     if (groups.containsKey(closedGrp)) {
       rebuildEntry(closedGrp);
       renderLibrary();

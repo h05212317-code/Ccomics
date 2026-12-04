@@ -8,6 +8,7 @@ import java.io.*;
 import java.nio.*;
 import java.nio.channels.*;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import jcifs.*;
 import jcifs.config.PropertyConfiguration;
 import jcifs.context.BaseContext;
@@ -19,7 +20,58 @@ final class Archive implements Closeable {
   /** PC 원격 폴더 책이면 그 파일의 보관본(읽기 화면에서 미리 받기 시작용). */
   WebDav.Cache remote;
   final List<ZipArchiveEntry> pages = new ArrayList<>();
+  final ConcurrentHashMap<Integer, PageMeta> pageMeta = new ConcurrentHashMap<>();
   final File spool;
+
+  /** 페이지별 원본 이미지 메타데이터(파일명·포맷·용량·원본 해상도). */
+  static final class PageMeta {
+    final String name;
+    final String format;
+    final long bytes;
+    final int width;
+    final int height;
+
+    PageMeta(String name, String format, long bytes, int width, int height) {
+      this.name = name;
+      this.format = format;
+      this.bytes = bytes;
+      this.width = width;
+      this.height = height;
+    }
+
+    boolean hasDimensions() {
+      return width > 0 && height > 0;
+    }
+  }
+
+  static String baseName(String entryName) {
+    if (entryName == null) return "";
+    String p = entryName.replace('\\', '/');
+    int slash = p.lastIndexOf('/');
+    return slash >= 0 ? p.substring(slash + 1) : p;
+  }
+
+  static String extensionFormat(String name) {
+    if (name == null) return "";
+    int dot = name.lastIndexOf('.');
+    if (dot < 0 || dot + 1 >= name.length()) return "";
+    String ext = name.substring(dot + 1).toUpperCase(Locale.ROOT);
+    return "JPEG".equals(ext) ? "JPG" : ext;
+  }
+
+  static String formatLabel(String mime, String entryName) {
+    if (mime != null && !mime.isEmpty()) {
+      String m = mime.toLowerCase(Locale.ROOT);
+      if (m.contains("jpeg") || m.contains("jpg")) return "JPG";
+      if (m.contains("webp")) return "WEBP";
+      if (m.contains("png")) return "PNG";
+      if (m.contains("gif")) return "GIF";
+      if (m.contains("avif")) return "AVIF";
+      if (m.contains("heif") || m.contains("heic")) return "HEIF";
+      if (m.contains("bmp")) return "BMP";
+    }
+    return extensionFormat(baseName(entryName));
+  }
   static final long MAX_PAGE = 128L << 20;
   static final Set<File> activeSpools = new HashSet<>();
 
@@ -521,6 +573,48 @@ final class Archive implements Closeable {
     return pages.get(i).getName();
   }
 
+  private PageMeta recordMeta(int i, ZipArchiveEntry entry, int width, int height, String mime) {
+    PageMeta meta =
+        new PageMeta(
+            baseName(entry.getName()),
+            formatLabel(mime, entry.getName()),
+            Math.max(0L, entry.getSize()),
+            Math.max(0, width),
+            Math.max(0, height));
+    if (meta.hasDimensions()) pageMeta.put(i, meta);
+    return meta;
+  }
+
+  /** UI 스레드에서 즉시 읽을 수 있는 페이지 메타(원본 해상도 미확인 시 파일명·용량만 반환). */
+  PageMeta cachedMeta(int i) {
+    if (i < 0 || i >= pages.size()) return new PageMeta("", "", 0L, 0, 0);
+    PageMeta cached = pageMeta.get(i);
+    if (cached != null) return cached;
+    ZipArchiveEntry entry = pages.get(i);
+    return new PageMeta(
+        baseName(entry.getName()),
+        formatLabel(null, entry.getName()),
+        Math.max(0L, entry.getSize()),
+        0,
+        0);
+  }
+
+  /** 백그라운드 스레드에서 원본 이미지 해상도와 MIME만 헤더로 읽어 캐시한다. */
+  PageMeta probeMeta(int i) throws IOException {
+    if (i < 0 || i >= pages.size()) return new PageMeta("", "", 0L, 0, 0);
+    PageMeta cached = pageMeta.get(i);
+    if (cached != null && cached.hasDimensions()) return cached;
+    ZipArchiveEntry entry = pages.get(i);
+    if (entry.getSize() < 1 || entry.getSize() > MAX_PAGE || !zip.canReadEntryData(entry))
+      return cachedMeta(i);
+    BitmapFactory.Options options = new BitmapFactory.Options();
+    options.inJustDecodeBounds = true;
+    try (InputStream input = limited(entry)) {
+      BitmapFactory.decodeStream(input, null, options);
+    }
+    return recordMeta(i, entry, options.outWidth, options.outHeight, options.outMimeType);
+  }
+
   boolean landscape(int page) throws IOException {
     ZipArchiveEntry entry = pages.get(page);
     if (entry.getSize() < 1 || entry.getSize() > MAX_PAGE || !zip.canReadEntryData(entry))
@@ -530,6 +624,8 @@ final class Archive implements Closeable {
     try (InputStream input = limited(entry)) {
       BitmapFactory.decodeStream(input, null, options);
     }
+    if (options.outWidth > 0 && options.outHeight > 0)
+      recordMeta(page, entry, options.outWidth, options.outHeight, options.outMimeType);
     return options.outWidth > options.outHeight && options.outHeight > 0;
   }
 
@@ -575,6 +671,7 @@ final class Archive implements Closeable {
       BitmapFactory.decodeStream(in, null, o);
     }
     if (o.outWidth < 1 || o.outHeight < 1) throw new IOException("손상되었거나 지원하지 않는 이미지입니다.");
+    recordMeta(i, e, o.outWidth, o.outHeight, o.outMimeType);
     int sample = 1;
     long maxPixels = Math.min(8000000L, Runtime.getRuntime().maxMemory() / 96);
     while ((o.outWidth / (long) sample) * (o.outHeight / (long) sample) > maxPixels

@@ -22,6 +22,7 @@ final class Reader extends View {
         }
       };
   final Set<Integer> loading = new HashSet<>();
+  final Set<Integer> probingMeta = new HashSet<>();
   final Map<Integer, String> errors = new HashMap<>();
   final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
   final GestureDetector immediateTaps, centerDoubleTaps;
@@ -411,7 +412,43 @@ final class Reader extends View {
     if (mode == 3) images.put(i, b);
     else window.loaded(i, b);
     resumeTurn();
+    if (host.overlay != null) host.refreshReaderImageInfo();
     invalidate();
+  }
+
+  /** 현재 페이지의 원본 이미지 정보를 즉시 반환하고, 해상도가 아직 없으면 백그라운드에서 헤더만 읽는다. */
+  Archive.PageMeta pageInfo(int i) {
+    if (i < 0 || i >= count()) return new Archive.PageMeta("", "", 0L, 0, 0);
+    Archive.PageMeta meta = archive.cachedMeta(i);
+    if (meta.hasDimensions()) return meta;
+    Bitmap decoded = mode == 3 ? images.get(i) : window.image(i);
+    if (decoded != null && decoded.getWidth() > 0 && decoded.getHeight() > 0) {
+      return new Archive.PageMeta(
+          meta.name, meta.format, meta.bytes, decoded.getWidth(), decoded.getHeight());
+    }
+    if (!closed && !loading.contains(i) && probingMeta.add(i)) {
+      io.execute(
+          () -> {
+            try {
+              archive.probeMeta(i);
+            } catch (Exception ignored) {
+            }
+            post(
+                () -> {
+                  probingMeta.remove(i);
+                  if (!closed && host.overlay != null) host.refreshReaderImageInfo();
+                });
+          });
+    }
+    return meta;
+  }
+
+  /** 두 페이지 보기에서 단면 1장이 좌/우 한쪽 반면에만 그려지는 상태인지 판별한다(Reader.sheet와 동일 기준). */
+  boolean isDualHalfSingle(int[] spread) {
+    return spread.length == 1
+        && dual()
+        && !(solo && spread[0] == 0)
+        && !landscape.get(spread[0]);
   }
 
   void drawPage(Canvas c, int i, float l, float r, int align) {
