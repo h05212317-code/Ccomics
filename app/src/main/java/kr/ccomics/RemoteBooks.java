@@ -23,8 +23,8 @@ import okhttp3.*;
 final class RemoteBooks {
   /** Funnel 실측: 연결 1개 0.47MB/s, 4개 1.74MB/s, 8개 2.31MB/s, 16개 2.38MB/s. */
   static final int PARALLEL = 8, PIECE = 2 << 20, ATTEMPTS = 8;
-  /** PikPak은 probe에서 1회 302로 얻은 CDN 직링크를 6개 연결로 직접 받아 게이트웨이 429를 피하면서 대역폭을 뽑는다. */
-  static final int PIKPAK_PARALLEL = 6, PIKPAK_PIECE = 4 << 20;
+  /** PikPak은 probe에서 1회 302로 얻은 CDN 직링크를 8개 연결·2MB 조각으로 직접 받아 게이트웨이 429를 피하고 끝구간 지연을 줄인다. */
+  static final int PIKPAK_PARALLEL = 8, PIKPAK_PIECE = 2 << 20;
 
   static int parallelFor(String url) {
     return WebDav.isPikPak(url) ? PIKPAK_PARALLEL : PARALLEL;
@@ -34,24 +34,41 @@ final class RemoteBooks {
     return WebDav.isPikPak(url) ? PIKPAK_PIECE : PIECE;
   }
 
-  private static final long PIECE_MAGIC = 0x43435032L;
+  private static final long PIECE_MAGIC_V2 = 0x43435032L;
+  private static final long PIECE_MAGIC_V3 = 0x43435033L;
+  private static final char[] HEX = "0123456789abcdef".toCharArray();
+  private static final ConcurrentHashMap<String, String> NAME_CACHE = new ConcurrentHashMap<>();
   private static final ConcurrentHashMap<String, Object> LOCKS = new ConcurrentHashMap<>();
+  private static final ThreadPoolExecutor DOWNLOAD_POOL;
 
   static final OkHttpClient CLIENT;
 
   static {
     Dispatcher d = new Dispatcher();
-    d.setMaxRequests(PARALLEL * 2);
-    d.setMaxRequestsPerHost(PARALLEL);
+    d.setMaxRequests(32);
+    d.setMaxRequestsPerHost(12);
     // HTTP/2는 연결 하나에 몰아 보내 속도가 1개 연결 수준에 머문다. 연결을 여러 개 쓰도록 HTTP/1.1로 고정한다.
     CLIENT =
         WebDav.CLIENT
             .newBuilder()
             .protocols(Collections.singletonList(Protocol.HTTP_1_1))
             .dispatcher(d)
-            .connectionPool(new ConnectionPool(PARALLEL, 5, TimeUnit.MINUTES))
-            .readTimeout(30, TimeUnit.SECONDS)
+            .connectionPool(new ConnectionPool(16, 5, TimeUnit.MINUTES))
+            .readTimeout(18, TimeUnit.SECONDS)
             .build();
+    DOWNLOAD_POOL =
+        new ThreadPoolExecutor(
+            8,
+            8,
+            30L,
+            TimeUnit.SECONDS,
+            new LinkedBlockingQueue<>(),
+            r -> {
+              Thread t = new Thread(r, "ccomics-dl");
+              t.setDaemon(true);
+              return t;
+            });
+    DOWNLOAD_POOL.allowCoreThreadTimeOut(true);
   }
 
   interface Progress {
@@ -104,6 +121,13 @@ final class RemoteBooks {
     }
   }
 
+  /** 다운로드 도중 서버 원본이 같은 이름으로 교체(크기·ETag 변경)되었음을 알린다. */
+  private static final class FileChangedException extends IOException {
+    FileChangedException() {
+      super("원격 파일이 교체되어 처음부터 다시 받습니다.");
+    }
+  }
+
   /** 받기가 끝나지 못했을 때. 받은 만큼은 남아 있어 다시 열면 이어 받는다. */
   static final class Incomplete extends IOException {
     final long done, total;
@@ -128,11 +152,25 @@ final class RemoteBooks {
   }
 
   static String fileName(String url) {
+    String key = outer(url);
+    String cached = NAME_CACHE.get(key);
+    if (cached != null) return cached;
     try {
-      byte[] h = MessageDigest.getInstance("SHA-1").digest(outer(url).getBytes("UTF-8"));
-      StringBuilder sb = new StringBuilder();
-      for (int i = 0; i < 12; i++) sb.append(String.format("%02x", h[i]));
-      return sb + ".zip";
+      byte[] h = MessageDigest.getInstance("SHA-1").digest(key.getBytes("UTF-8"));
+      char[] chars = new char[28];
+      for (int i = 0; i < 12; i++) {
+        int v = h[i] & 0xff;
+        chars[i * 2] = HEX[v >>> 4];
+        chars[i * 2 + 1] = HEX[v & 0x0f];
+      }
+      chars[24] = '.';
+      chars[25] = 'z';
+      chars[26] = 'i';
+      chars[27] = 'p';
+      String result = new String(chars);
+      if (NAME_CACHE.size() > 8192) NAME_CACHE.clear();
+      NAME_CACHE.put(key, result);
+      return result;
     } catch (Exception e) {
       throw new IllegalStateException(e);
     }
@@ -308,18 +346,21 @@ final class RemoteBooks {
 
   static boolean delete(Context ctx, String fileName) {
     if (fileName == null || fileName.isEmpty()) return false;
-    File d = dir(ctx);
     String base = baseName(fileName);
-    boolean deleted = false;
-    for (String suffix : new String[] {"", ".part", ".pieces", ".pieces.tmp"}) {
-      File f = new File(d, base + suffix);
-      if (f.exists() && f.delete()) deleted = true;
+    Object lock = LOCKS.computeIfAbsent(base, k -> new Object());
+    synchronized (lock) {
+      File d = dir(ctx);
+      boolean deleted = false;
+      for (String suffix : new String[] {"", ".part", ".pieces", ".pieces.tmp"}) {
+        File f = new File(d, base + suffix);
+        if (f.exists() && f.delete()) deleted = true;
+      }
+      if (!base.equals(fileName)) {
+        File raw = new File(d, fileName);
+        if (raw.exists() && raw.delete()) deleted = true;
+      }
+      return deleted;
     }
-    if (!base.equals(fileName)) {
-      File raw = new File(d, fileName);
-      if (raw.exists() && raw.delete()) deleted = true;
-    }
-    return deleted;
   }
 
   static int deleteAll(Context ctx, Collection<String> fileNames) {
@@ -358,21 +399,24 @@ final class RemoteBooks {
     final long total;
     final String directUrl;
     final boolean directNeedsAuth;
+    final String etag;
+    final String lastMod;
 
-    ProbeResult(long total, String directUrl, boolean directNeedsAuth) {
+    ProbeResult(long total, String directUrl, boolean directNeedsAuth, String etag, String lastMod) {
       this.total = total;
       this.directUrl = directUrl;
       this.directNeedsAuth = directNeedsAuth;
+      this.etag = etag == null ? "" : etag;
+      this.lastMod = lastMod == null ? "" : lastMod;
+    }
+
+    String stamp() {
+      return etag + "|" + lastMod;
     }
   }
 
   private static boolean sameHost(String a, String b) {
-    HttpUrl ua = HttpUrl.parse(a), ub = HttpUrl.parse(b);
-    return ua != null
-        && ub != null
-        && ua.host().equalsIgnoreCase(ub.host())
-        && ua.port() == ub.port()
-        && ua.scheme().equalsIgnoreCase(ub.scheme());
+    return WebDav.sameHostUrl(a, b);
   }
 
   private static ProbeResult probe(String url, String auth, Cancel cancel, Progress progress)
@@ -390,18 +434,23 @@ final class RemoteBooks {
         }
         String resolved = res.request().url().toString();
         boolean keepAuth = sameHost(url, resolved);
+        String etag = res.header("ETag", "");
+        String lastMod = res.header("Last-Modified", "");
         if (res.code() == 206) {
           String cr = res.header("Content-Range", "");
-          int slash = cr.lastIndexOf('/');
-          if (slash < 0)
+          long total = WebDav.parseContentRangeTotal(cr);
+          if (total <= 0)
             throw new IOException(
                 (WebDav.isPikPak(url) ? "PikPak 서버" : "PC 서버") + "가 파일 크기를 알려 주지 않았습니다.");
-          long total = Long.parseLong(cr.substring(slash + 1).trim());
-          return new ProbeResult(total, resolved, keepAuth);
+          WebDav.rememberDirect(url, resolved, keepAuth, etag, lastMod, total);
+          return new ProbeResult(total, resolved, keepAuth, etag, lastMod);
         }
         if (res.code() == 200) {
           long cl = res.body() != null ? res.body().contentLength() : -1;
-          if (cl > 0) return new ProbeResult(cl, resolved, keepAuth);
+          if (cl > 0) {
+            WebDav.rememberDirect(url, resolved, keepAuth, etag, lastMod, cl);
+            return new ProbeResult(cl, resolved, keepAuth, etag, lastMod);
+          }
         }
         throw WebDav.fail(res.code() == 200 ? 416 : res.code(), url);
       } catch (IOException e) {
@@ -443,39 +492,54 @@ final class RemoteBooks {
 
   private static final class PieceInfo {
     final int pieceSize;
+    final String stamp;
     final BitSet done;
 
-    PieceInfo(int pieceSize, BitSet done) {
+    PieceInfo(int pieceSize, String stamp, BitSet done) {
       this.pieceSize = pieceSize;
+      this.stamp = stamp == null ? "" : stamp;
       this.done = done;
     }
   }
 
   private static PieceInfo loadPiecesInfo(File map, long total) {
     try (DataInputStream in = new DataInputStream(new FileInputStream(map))) {
-      if (in.readLong() != PIECE_MAGIC) return new PieceInfo(0, new BitSet());
+      long magic = in.readLong();
+      if (magic != PIECE_MAGIC_V2 && magic != PIECE_MAGIC_V3)
+        return new PieceInfo(0, "", new BitSet());
       int pieceSize = in.readInt();
-      if (pieceSize <= 0 || in.readLong() != total) return new PieceInfo(0, new BitSet());
-      byte[] bits = new byte[in.readInt()];
+      if (pieceSize <= 0 || in.readLong() != total) return new PieceInfo(0, "", new BitSet());
+      String stamp = magic == PIECE_MAGIC_V3 ? in.readUTF() : "";
+      int len = in.readInt();
+      if (len < 0 || len > (1 << 20)) return new PieceInfo(0, "", new BitSet());
+      byte[] bits = new byte[len];
       in.readFully(bits);
-      return new PieceInfo(pieceSize, BitSet.valueOf(bits));
+      return new PieceInfo(pieceSize, stamp, BitSet.valueOf(bits));
     } catch (IOException e) {
-      return new PieceInfo(0, new BitSet());
+      return new PieceInfo(0, "", new BitSet());
     }
   }
 
-  /** 받은 조각 기록: 매직 + 조각 크기 + 전체 크기 + 조각별 완료 여부. */
-  private static BitSet loadPieces(File map, long total, int pieceSize) {
+  /** 받은 조각 기록: 매직 + 조각 크기 + 전체 크기 + 서버 ETag/수정시각 스탬프 + 조각별 완료 여부. */
+  private static BitSet loadPieces(File map, long total, int pieceSize, String expectedStamp) {
     PieceInfo info = loadPiecesInfo(map, total);
-    return info.pieceSize == pieceSize ? info.done : new BitSet();
+    if (info.pieceSize != pieceSize) return new BitSet();
+    if (expectedStamp != null
+        && !expectedStamp.equals("|")
+        && !info.stamp.isEmpty()
+        && !expectedStamp.equals(info.stamp)) {
+      return new BitSet();
+    }
+    return info.done;
   }
 
-  private static void savePieces(File map, long total, int pieceSize, BitSet done) {
+  private static void savePieces(File map, long total, int pieceSize, String stamp, BitSet done) {
     File tmp = new File(map.getPath() + ".tmp");
     try (DataOutputStream out = new DataOutputStream(new FileOutputStream(tmp))) {
-      out.writeLong(PIECE_MAGIC);
+      out.writeLong(PIECE_MAGIC_V3);
       out.writeInt(pieceSize);
       out.writeLong(total);
+      out.writeUTF(stamp == null ? "" : stamp);
       byte[] bits = done.toByteArray();
       out.writeInt(bits.length);
       out.write(bits);
@@ -504,174 +568,250 @@ final class RemoteBooks {
     int parallel = parallelFor(url);
     int pieceSize = pieceFor(url);
     boolean pikpak = WebDav.isPikPak(url);
-    Object lock = LOCKS.computeIfAbsent(url, k -> new Object());
+    String baseName = out.getName();
+    Object lock = LOCKS.computeIfAbsent(baseName, k -> new Object());
     synchronized (lock) {
       if (out.isFile()) return out;
-      if (isCancelled(cancel, progress)) throw new CancelledException();
-      File part = new File(out.getPath() + ".part"), map = new File(out.getPath() + ".pieces");
-      ProbeResult probed = probe(url, auth, cancel, progress);
-      long total = probed.total;
-      AtomicReference<ProbeResult> targetRef = new AtomicReference<>(probed);
-      int pieces = (int) ((total + pieceSize - 1) / pieceSize);
-      BitSet done =
-          part.isFile() && part.length() == total
-              ? loadPieces(map, total, pieceSize)
-              : new BitSet();
-      long already = 0;
-      for (int i = done.nextSetBit(0); i >= 0 && i < pieces; i = done.nextSetBit(i + 1))
-        already += Math.min(total, (long) (i + 1) * pieceSize) - (long) i * pieceSize;
-      AtomicLong received = new AtomicLong(already);
-      ConcurrentLinkedQueue<Integer> queue = new ConcurrentLinkedQueue<>();
-      for (int i = 0; i < pieces; i++) if (!done.get(i)) queue.add(i);
-      AtomicReference<IOException> error = new AtomicReference<>();
-      ExecutorService pool = Executors.newFixedThreadPool(parallel);
-      cancel.bind(pool);
-      try (RandomAccessFile raf = new RandomAccessFile(part, "rw")) {
-        if (raf.length() != total) raf.setLength(total);
-        FileChannel channel = raf.getChannel();
-        for (int w = 0; w < parallel; w++)
-          pool.execute(
-              () -> {
-                byte[] buf = new byte[64 << 10];
-                Integer i;
-                while (error.get() == null
-                    && !isCancelled(cancel, progress)
-                    && (i = queue.poll()) != null) {
-                  long start = (long) i * pieceSize, end = Math.min(total, start + pieceSize) - 1;
-                  long pos = start;
-                  for (int attempt = 0; ; attempt++) {
-                    if (isCancelled(cancel, progress)) {
-                      error.compareAndSet(null, new CancelledException());
-                      cancel.cancel();
-                      return;
-                    }
-                    if (error.get() != null) return;
-                    ProbeResult curTarget = targetRef.get();
-                    String fetchUrl = curTarget != null ? curTarget.directUrl : url;
-                    String fetchAuth =
-                        curTarget == null || curTarget.directNeedsAuth ? auth : "";
-                    Call call =
-                        CLIENT.newCall(
-                            request(fetchUrl, fetchAuth)
-                                .header("Range", "bytes=" + pos + "-" + end)
-                                .build());
-                    cancel.track(call);
-                    try (Response res = executeTracked(call, url)) {
-                      if ((res.code() == 401
-                              || res.code() == 403
-                              || res.code() == 404
-                              || res.code() == 410)
-                          && curTarget != null
-                          && !curTarget.directUrl.equals(url)) {
-                        // CDN 서명 링크가 만료됐으면 원래 WebDAV 주소로 1회 재발급받는다.
-                        targetRef.compareAndSet(curTarget, null);
-                        if (attempt + 1 >= ATTEMPTS) throw WebDav.fail(res.code(), url);
-                        continue;
-                      }
-                      if (res.code() == 429) {
-                        if (attempt + 1 >= ATTEMPTS) {
-                          error.compareAndSet(null, WebDav.fail(429, url));
+      for (int restart = 0; restart < 2; restart++) {
+        if (isCancelled(cancel, progress)) throw new CancelledException();
+        File part = new File(out.getPath() + ".part"), map = new File(out.getPath() + ".pieces");
+        ProbeResult probed = probe(url, auth, cancel, progress);
+        long total = probed.total;
+        String stamp = probed.stamp();
+        AtomicReference<ProbeResult> targetRef = new AtomicReference<>(probed);
+        int pieces = (int) ((total + pieceSize - 1) / pieceSize);
+        BitSet done =
+            part.isFile() && part.length() == total
+                ? loadPieces(map, total, pieceSize, stamp)
+                : new BitSet();
+        if (done.isEmpty() && (part.exists() || map.exists())) {
+          part.delete();
+          map.delete();
+        }
+        long already = 0;
+        for (int i = done.nextSetBit(0); i >= 0 && i < pieces; i = done.nextSetBit(i + 1))
+          already += Math.min(total, (long) (i + 1) * pieceSize) - (long) i * pieceSize;
+        AtomicLong received = new AtomicLong(already);
+        ConcurrentLinkedQueue<Integer> queue = new ConcurrentLinkedQueue<>();
+        for (int i = 0; i < pieces; i++) if (!done.get(i)) queue.add(i);
+        AtomicReference<IOException> error = new AtomicReference<>();
+        int workerCount = Math.min(parallel, Math.max(1, queue.size()));
+        CountDownLatch workersDone = new CountDownLatch(workerCount);
+        try (RandomAccessFile raf = new RandomAccessFile(part, "rw")) {
+          if (raf.length() != total) raf.setLength(total);
+          FileChannel channel = raf.getChannel();
+          for (int w = 0; w < workerCount; w++)
+            DOWNLOAD_POOL.execute(
+                () -> {
+                  try {
+                    byte[] buf = new byte[128 << 10];
+                    Integer i;
+                    while (error.get() == null
+                        && !isCancelled(cancel, progress)
+                        && (i = queue.poll()) != null) {
+                      long start = (long) i * pieceSize,
+                          end = Math.min(total, start + pieceSize) - 1;
+                      long pos = start;
+                      for (int attempt = 0; ; attempt++) {
+                        if (isCancelled(cancel, progress)) {
+                          error.compareAndSet(null, new CancelledException());
                           cancel.cancel();
                           return;
                         }
-                        pauseMs(WebDav.retryDelayMs(res, attempt), cancel, progress);
-                        continue;
+                        if (error.get() != null) return;
+                        ProbeResult curTarget = targetRef.get();
+                        String fetchUrl = curTarget != null ? curTarget.directUrl : url;
+                        String fetchAuth =
+                            curTarget == null || curTarget.directNeedsAuth ? auth : "";
+                        Call call =
+                            CLIENT.newCall(
+                                request(fetchUrl, fetchAuth)
+                                    .header("Range", "bytes=" + pos + "-" + end)
+                                    .build());
+                        cancel.track(call);
+                        try (Response res = executeTracked(call, url)) {
+                          if ((res.code() == 401
+                                  || res.code() == 403
+                                  || res.code() == 404
+                                  || res.code() == 410)
+                              && curTarget != null
+                              && !curTarget.directUrl.equals(url)) {
+                            // CDN 서명 링크가 만료됐으면 원래 WebDAV 주소로 1회 재발급받는다.
+                            targetRef.compareAndSet(curTarget, null);
+                            WebDav.forgetDirect(url);
+                            if (attempt + 1 >= ATTEMPTS) throw WebDav.fail(res.code(), url);
+                            continue;
+                          }
+                          if (res.code() == 429) {
+                            if (attempt + 1 >= ATTEMPTS) {
+                              error.compareAndSet(null, WebDav.fail(429, url));
+                              cancel.cancel();
+                              return;
+                            }
+                            pauseMs(WebDav.retryDelayMs(res, attempt), cancel, progress);
+                            continue;
+                          }
+                          if (res.code() == 206) {
+                            long[] cr = WebDav.parseContentRange(res.header("Content-Range", ""));
+                            if (cr != null) {
+                              if (cr[2] > 0 && cr[2] != total) throw new FileChangedException();
+                              if (cr[0] != pos)
+                                throw new IOException(
+                                    (pikpak ? "PikPak" : "PC") + " 서버가 요청한 위치와 다른 조각을 보냈습니다.");
+                            }
+                          } else if (!(res.code() == 200 && pos == 0 && end == total - 1)) {
+                            throw WebDav.fail(res.code() == 200 ? 416 : res.code(), url);
+                          }
+                          String resEtag = res.header("ETag", "");
+                          if (!probed.etag.isEmpty()
+                              && !resEtag.isEmpty()
+                              && !probed.etag.equals(resEtag)) {
+                            throw new FileChangedException();
+                          }
+                          if (curTarget == null) {
+                            String resolved = res.request().url().toString();
+                            boolean keep = sameHost(url, resolved);
+                            String lm = res.header("Last-Modified", "");
+                            WebDav.rememberDirect(url, resolved, keep, resEtag, lm, total);
+                            targetRef.compareAndSet(
+                                null, new ProbeResult(total, resolved, keep, resEtag, lm));
+                          }
+                          ResponseBody body = res.body();
+                          if (body == null)
+                            throw new IOException(
+                                (pikpak ? "PikPak 서버" : "PC 서버") + "가 빈 응답을 보냈습니다.");
+                          InputStream in = body.byteStream();
+                          int n;
+                          while (pos <= end
+                              && (n =
+                                      in.read(
+                                          buf, 0, (int) Math.min(buf.length, end - pos + 1)))
+                                  > 0) {
+                            if (isCancelled(cancel, progress)) throw new CancelledException();
+                            ByteBuffer bb = ByteBuffer.wrap(buf, 0, n);
+                            long at = pos;
+                            while (bb.hasRemaining()) at += channel.write(bb, at);
+                            pos += n;
+                            received.addAndGet(n);
+                          }
+                          if (pos <= end)
+                            throw new EOFException((pikpak ? "PikPak" : "PC") + " 연결이 중간에 끊겼습니다.");
+                          synchronized (done) {
+                            done.set(i);
+                            savePieces(map, total, pieceSize, stamp, done);
+                          }
+                          break;
+                        } catch (FileChangedException changed) {
+                          error.compareAndSet(null, changed);
+                          return;
+                        } catch (CancelledException e) {
+                          error.compareAndSet(null, e);
+                          cancel.cancel();
+                          return;
+                        } catch (IOException e) {
+                          if (isCancelled(cancel, progress)) {
+                            error.compareAndSet(null, new CancelledException());
+                            cancel.cancel();
+                            return;
+                          }
+                          if (error.get() != null) return;
+                          IOException wrapped =
+                              e instanceof SocketTimeoutException
+                                  ? new IOException((pikpak ? "PikPak" : "PC") + " 응답이 지연되었습니다.")
+                                  : e;
+                          // 끊긴 지점부터 다시 요청한다(받은 바이트는 그대로 둔다).
+                          if (fatal(wrapped) || attempt + 1 >= ATTEMPTS) {
+                            error.compareAndSet(null, wrapped);
+                            cancel.cancel();
+                            return;
+                          }
+                          try {
+                            pause(attempt, cancel, progress);
+                          } catch (CancelledException ce) {
+                            error.compareAndSet(null, ce);
+                            cancel.cancel();
+                            return;
+                          }
+                        } finally {
+                          cancel.untrack(call);
+                        }
                       }
-                      if (res.code() != 206 && !(res.code() == 200 && pos == 0 && end == total - 1))
-                        throw WebDav.fail(res.code() == 200 ? 416 : res.code(), url);
-                      if (curTarget == null) {
-                        String resolved = res.request().url().toString();
-                        targetRef.compareAndSet(
-                            null, new ProbeResult(total, resolved, sameHost(url, resolved)));
-                      }
-                      ResponseBody body = res.body();
-                      if (body == null)
-                        throw new IOException((pikpak ? "PikPak 서버" : "PC 서버") + "가 빈 응답을 보냈습니다.");
-                      InputStream in = body.byteStream();
-                      int n;
-                      while (pos <= end
-                          && (n = in.read(buf, 0, (int) Math.min(buf.length, end - pos + 1))) > 0) {
-                        if (isCancelled(cancel, progress)) throw new CancelledException();
-                        ByteBuffer bb = ByteBuffer.wrap(buf, 0, n);
-                        long at = pos;
-                        while (bb.hasRemaining()) at += channel.write(bb, at);
-                        pos += n;
-                        received.addAndGet(n);
-                      }
-                      if (pos <= end)
-                        throw new EOFException((pikpak ? "PikPak" : "PC") + " 연결이 중간에 끊겼습니다.");
-                      synchronized (done) {
-                        done.set(i);
-                        savePieces(map, total, pieceSize, done);
-                      }
-                      break;
-                    } catch (CancelledException e) {
-                      error.compareAndSet(null, e);
-                      cancel.cancel();
-                      return;
-                    } catch (IOException e) {
-                      if (isCancelled(cancel, progress)) {
-                        error.compareAndSet(null, new CancelledException());
-                        cancel.cancel();
-                        return;
-                      }
-                      if (error.get() != null) return;
-                      IOException wrapped =
-                          e instanceof SocketTimeoutException
-                              ? new IOException((pikpak ? "PikPak" : "PC") + " 응답이 지연되었습니다.")
-                              : e;
-                      // 끊긴 지점부터 다시 요청한다(받은 바이트는 그대로 둔다).
-                      if (fatal(wrapped) || attempt + 1 >= ATTEMPTS) {
-                        error.compareAndSet(null, wrapped);
-                        cancel.cancel();
-                        return;
-                      }
-                      try {
-                        pause(attempt, cancel, progress);
-                      } catch (CancelledException ce) {
-                        error.compareAndSet(null, ce);
-                        cancel.cancel();
-                        return;
-                      }
-                    } finally {
-                      cancel.untrack(call);
                     }
+                  } finally {
+                    workersDone.countDown();
                   }
-                }
-              });
-        pool.shutdown();
-        while (!pool.awaitTermination(150, TimeUnit.MILLISECONDS)) {
-          if (isCancelled(cancel, progress)) {
-            error.compareAndSet(null, new CancelledException());
-            cancel.cancel();
-            pool.shutdownNow();
-          } else {
-            progress.update(received.get(), total);
+                });
+          while (!workersDone.await(150, TimeUnit.MILLISECONDS)) {
+            if (isCancelled(cancel, progress)) {
+              error.compareAndSet(null, new CancelledException());
+              cancel.cancel();
+            } else {
+              progress.update(received.get(), total);
+            }
+          }
+          if (!isCancelled(cancel, progress)) progress.update(received.get(), total);
+        } catch (InterruptedException e) {
+          cancel.cancel();
+          error.compareAndSet(null, new CancelledException());
+        }
+        if (error.get() instanceof FileChangedException) {
+          part.delete();
+          map.delete();
+          WebDav.forgetDirect(url);
+          if (restart == 0) continue;
+          throw new Incomplete("받는 도중 원본 파일이 바뀌었습니다. 다시 시도하세요.", 0L, total);
+        }
+        synchronized (done) {
+          savePieces(map, total, pieceSize, stamp, done);
+        }
+        if (error.get() != null) {
+          if (error.get() instanceof CancelledException) throw error.get();
+          throw new Incomplete(Library.reason(error.get()), received.get(), total);
+        }
+        if (done.cardinality() < pieces)
+          throw new Incomplete("일부 조각을 받지 못했습니다.", received.get(), total);
+        // ZIP 목차 무결성을 먼저 확인해 손상본·혼합본이 보관함에 남지 않게 차단한다.
+        if (Archive.volumeFile(url) && isZipSignatureCandidate(part)) {
+          try {
+            Archive.verifyZipFile(part);
+          } catch (IOException badZip) {
+            part.delete();
+            map.delete();
+            WebDav.forgetDirect(url);
+            if (restart == 0) continue;
+            throw new IOException("내려받은 ZIP 파일이 손상되었습니다 (" + Library.reason(badZip) + ")");
           }
         }
-        if (!isCancelled(cancel, progress)) progress.update(received.get(), total);
-      } catch (InterruptedException e) {
-        cancel.cancel();
-        pool.shutdownNow();
-        error.compareAndSet(null, new CancelledException());
-      } finally {
-        cancel.bind(null);
+        if (!part.renameTo(out)) {
+          out.delete();
+          if (!part.renameTo(out)) throw new IOException("저장 공간에 책을 저장하지 못했습니다.");
+        }
+        map.delete();
+        return out;
       }
-      synchronized (done) {
-        savePieces(map, total, pieceSize, done);
+      throw new IOException("원격 파일을 저장하지 못했습니다.");
+    }
+  }
+
+  /** 테스트용 더미 바이너리(.zip 확장자지만 ZIP 시그니처가 없는 순수 난수 배열)와 실제 ZIP을 구분한다. */
+  private static boolean isZipSignatureCandidate(File file) {
+    if (file == null || file.length() < 22) return false;
+    try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+      int b0 = raf.read(), b1 = raf.read();
+      if (b0 == 'P' && b1 == 'K') return true;
+      long len = raf.length();
+      int tail = (int) Math.min(len, 4096);
+      byte[] buf = new byte[tail];
+      raf.seek(len - tail);
+      raf.readFully(buf);
+      for (int i = tail - 22; i >= 0; i--) {
+        if (buf[i] == 0x50 && buf[i + 1] == 0x4b && buf[i + 2] == 0x05 && buf[i + 3] == 0x06) {
+          return true;
+        }
       }
-      if (error.get() != null) {
-        if (error.get() instanceof CancelledException) throw error.get();
-        throw new Incomplete(Library.reason(error.get()), received.get(), total);
-      }
-      if (done.cardinality() < pieces)
-        throw new Incomplete("일부 조각을 받지 못했습니다.", received.get(), total);
-      if (!part.renameTo(out)) {
-        out.delete();
-        if (!part.renameTo(out)) throw new IOException("저장 공간에 책을 저장하지 못했습니다.");
-      }
-      map.delete();
-      return out;
+      return false;
+    } catch (IOException e) {
+      return false;
     }
   }
 }

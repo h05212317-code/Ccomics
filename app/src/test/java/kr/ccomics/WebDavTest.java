@@ -338,6 +338,16 @@ public class WebDavTest {
       assertTrue(
           "served too many bytes during cover scan: " + bytesServed.get(),
           bytesServed.get() < (long) zipBytes.length * 2);
+      // 무디스크 QuickChannel을 쓰므로 cacheDir/remote에 .part/.map 임시 파일이 전혀 남지 않아야 한다.
+      File[] diskCache = WebDav.Cache.dir(ctx).listFiles();
+      assertTrue(
+          "quick scan should not create disk .part/.map files",
+          diskCache == null || diskCache.length == 0);
+      // 수정 시각이 1초 흔들려도(2초 허용 오차 이내) 불필요하게 재색인 대상에 넣지 않는다.
+      List<Long> rePending = new ArrayList<>();
+      Library.Book first = books.get(0);
+      lib.record(1L, first.url, "vol1.zip", root + "seriesA/", first.size, first.changed + 1000L, 999L, rePending);
+      assertTrue("1s timestamp jitter should not trigger re-scan", rePending.isEmpty());
     } finally {
       s.shutdown();
     }

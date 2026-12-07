@@ -42,7 +42,18 @@ public final class Main extends Activity {
   SharedPreferences prefs;
   final ExecutorService worker = Executors.newSingleThreadExecutor(),
       readerIO = Executors.newCachedThreadPool(),
-      thumbs = Executors.newFixedThreadPool(4);
+      thumbs =
+          new ThreadPoolExecutor(
+              4,
+              4,
+              20L,
+              TimeUnit.SECONDS,
+              new LinkedBlockingDeque<Runnable>() {
+                @Override
+                public boolean offer(Runnable r) {
+                  return offerFirst(r);
+                }
+              });
   final LruCache<String, Bitmap> coverCache =
       new LruCache<String, Bitmap>(
           Math.min(48 << 20, Math.max(16 << 20, (int) (Runtime.getRuntime().maxMemory() / 8)))) {
@@ -69,8 +80,15 @@ public final class Main extends Activity {
   }
   TextView readerStatusText;
   GridView grid;
+  List<CoverItem> gridCovers;
+  BaseAdapter gridAdapter;
+  boolean gridVolumes;
   ListView shelfList;
   StarSectionAdapter sectionAdapter;
+  Drawable cloudIconProto, cachedCloudIconProto;
+  int cloudIconThemeHash;
+  final Set<Long> retriedCorruptBooks = ConcurrentHashMap.newKeySet();
+  boolean openingReady;
   Reader reader;
   View overlay, topBar;
   View readerTitleSlot;
@@ -1632,6 +1650,36 @@ public final class Main extends Activity {
     }
     entries = built;
     entriesHideTags = hideTags;
+    if (isDestroyed() || reader != null) return;
+    if (settingsPage == SETTINGS_NONE && !arrangeMode) {
+      if (sectionAdapter != null) {
+        for (StarSection sec : sectionAdapter.sections) {
+          for (CoverItem item : sec.items) {
+            SeriesEntry se = built.get(item.book.grp);
+            if (se != null) item.remoteState = se.remoteState;
+          }
+        }
+        sectionAdapter.notifyDataSetChanged();
+        return;
+      }
+      if (grid != null && gridAdapter != null && gridCovers != null) {
+        for (CoverItem item : gridCovers) {
+          if (gridVolumes) {
+            item.remoteState =
+                !Library.external(item.book)
+                    ? REMOTE_NONE
+                    : (WebDav.isUrl(item.book.url) && RemoteBooks.has(downloaded, item.book.url)
+                        ? REMOTE_CACHED
+                        : REMOTE_CLOUD);
+          } else {
+            SeriesEntry se = built.get(item.book.grp);
+            if (se != null) item.remoteState = se.remoteState;
+          }
+        }
+        gridAdapter.notifyDataSetChanged();
+        return;
+      }
+    }
     renderNow(true);
   }
 
@@ -1741,9 +1789,10 @@ public final class Main extends Activity {
                 if (mode == SOURCE_HIDDEN) return true;
                 return mode == SOURCE_CACHED_ONLY && !RemoteBooks.has(downloaded, x.url);
               });
+          final List<Library.Book> visible = Order.deduplicateBooks(all, downloaded);
           Map<String, List<Library.Book>> sorted = new LinkedHashMap<>();
-          for (int i = 0; i < all.size(); i++) {
-            Library.Book b = all.get(i);
+          for (int i = 0; i < visible.size(); i++) {
+            Library.Book b = visible.get(i);
             sorted.computeIfAbsent(b.grp, k -> new ArrayList<>()).add(b);
           }
           Map<String, SeriesEntry> built = new LinkedHashMap<>(sorted.size() * 2);
@@ -1755,7 +1804,7 @@ public final class Main extends Activity {
           runOnUiThread(
               () -> {
                 if (isDestroyed() || token != snapshotId) return;
-                books = all;
+                books = visible;
                 groups = sorted;
                 entries = built;
                 entriesHideTags = hideTags;
@@ -1772,6 +1821,9 @@ public final class Main extends Activity {
       dragController = null;
     }
     grid = null;
+    gridCovers = null;
+    gridAdapter = null;
+    gridVolumes = false;
     shelfList = null;
     sectionAdapter = null;
     scanBanner = null;
@@ -2260,7 +2312,7 @@ public final class Main extends Activity {
     final Library.Book book;
     final String title;
     final CharSequence subtitle;
-    final int remoteState;
+    int remoteState;
 
     CoverItem(Library.Book book, String title, CharSequence subtitle) {
       this(book, title, subtitle, REMOTE_NONE);
@@ -3162,7 +3214,7 @@ public final class Main extends Activity {
     int width = coverWidthDp();
     g.setColumnWidth(dp(width));
     g.setNumColumns(GridView.AUTO_FIT);
-    g.setAdapter(
+    BaseAdapter adapter =
         new BaseAdapter() {
           public int getCount() {
             return list.size();
@@ -3209,7 +3261,11 @@ public final class Main extends Activity {
             remoteMark(h.sub, item.remoteState);
             return h.root;
           }
-        });
+        };
+    gridCovers = list;
+    gridAdapter = adapter;
+    gridVolumes = volumes;
+    g.setAdapter(adapter);
     g.setOnItemClickListener(
         (p, v, pos, id) -> {
           remember();
@@ -3248,7 +3304,9 @@ public final class Main extends Activity {
           if (!key.equals(image.getTag())) return;
           File file = db.coverFile(id);
           if (!file.isFile()) return;
-          Bitmap bitmap = BitmapFactory.decodeFile(file.toString());
+          BitmapFactory.Options opts = new BitmapFactory.Options();
+          opts.inPreferredConfig = Bitmap.Config.RGB_565;
+          Bitmap bitmap = BitmapFactory.decodeFile(file.toString(), opts);
           if (bitmap != null) {
             coverCache.put(key, bitmap);
             if (!key.equals(image.getTag())) return;
@@ -3263,13 +3321,26 @@ public final class Main extends Activity {
   /** 기기 밖(PC 원격·Windows 공유) 책이면 아래 줄 오른쪽에 구름 아이콘을 붙인다. 보관함에 받아 둔 책은 파랗게 채운다. */
   void remoteMark(TextView sub, int remoteState) {
     if (remoteState == REMOTE_NONE) {
-      sub.setCompoundDrawablesRelative(null, null, null, null);
+      if (sub.getCompoundDrawablesRelative()[2] != null)
+        sub.setCompoundDrawablesRelative(null, null, null, null);
       return;
     }
-    boolean cached = remoteState == REMOTE_CACHED;
-    android.graphics.drawable.Drawable d =
-        getDrawable(cached ? R.drawable.icon_remote_filled : R.drawable.icon_remote).mutate();
-    d.setTint(cached ? remoteCachedColor() : muted);
+    int themeHash = (muted * 31) ^ remoteCachedColor();
+    if (cloudIconThemeHash != themeHash || cloudIconProto == null || cachedCloudIconProto == null) {
+      int size = dp(13);
+      Drawable c = getDrawable(R.drawable.icon_remote).mutate();
+      c.setTint(muted);
+      c.setBounds(0, 0, size, size);
+      Drawable f = getDrawable(R.drawable.icon_remote_filled).mutate();
+      f.setTint(remoteCachedColor());
+      f.setBounds(0, 0, size, size);
+      cloudIconProto = c;
+      cachedCloudIconProto = f;
+      cloudIconThemeHash = themeHash;
+    }
+    Drawable proto = remoteState == REMOTE_CACHED ? cachedCloudIconProto : cloudIconProto;
+    Drawable.ConstantState cs = proto.getConstantState();
+    Drawable d = cs != null ? cs.newDrawable(getResources()) : proto;
     int size = dp(13);
     d.setBounds(0, 0, size, size);
     sub.setCompoundDrawablePadding(dp(4));
@@ -3912,7 +3983,10 @@ public final class Main extends Activity {
 
   final Runnable refresh =
       () -> {
-        if (!isDestroyed() && reader == null) library(true);
+        if (!isDestroyed()
+            && reader == null
+            && settingsPage == SETTINGS_NONE
+            && (dragController == null || !dragController.dragging)) library(true);
       };
 
   final Set<Long> scanning = new HashSet<>();
@@ -3921,7 +3995,7 @@ public final class Main extends Activity {
       new DownloadService.ScanListener() {
         public void onScanChanged() {
           handler.removeCallbacks(refresh);
-          handler.postDelayed(refresh, 650);
+          handler.postDelayed(refresh, 1200);
         }
 
         public void onScanProgress(String bannerText) {
@@ -4341,7 +4415,8 @@ public final class Main extends Activity {
                 getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 if (batch) {
                   loadingBook = false;
-                  scanMessage = scanning.isEmpty() ? "" : "책과 표지를 확인하고 있습니다…";
+                  scanMessage =
+                      DownloadService.isScanning() ? DownloadService.currentScanBanner() : "";
                   updateScanBanner();
                   if (reader == null) refreshRemoteEntries();
                   toast(
@@ -4352,9 +4427,10 @@ public final class Main extends Activity {
                   Library.Book target = openBookId > 0 && db != null ? db.get(openBookId) : null;
                   if (target != null) {
                     openArchiveReady(target, requestId);
-                  } else {
+                  } else if (!openingReady) {
                     loadingBook = false;
-                    scanMessage = scanning.isEmpty() ? "" : "책과 표지를 확인하고 있습니다…";
+                    scanMessage =
+                        DownloadService.isScanning() ? DownloadService.currentScanBanner() : "";
                     updateScanBanner();
                     if (reader == null) refreshRemoteEntries();
                   }
@@ -4573,6 +4649,8 @@ public final class Main extends Activity {
   }
 
   void openArchiveReady(Library.Book b, int token) {
+    openingReady = true;
+    final boolean openedFromRemoteCache = WebDav.isUrl(b.url) && RemoteBooks.has(this, b.url);
     readerIO.execute(
         () -> {
           try {
@@ -4583,8 +4661,12 @@ public final class Main extends Activity {
               b.comicSeries = a.comicInfo.series;
               b.comicNumber = a.comicInfo.number;
             }
+            int pageCount = a.pages.size();
+            long openedAt = System.currentTimeMillis();
+            db.exec("UPDATE books SET pages=?,opened=? WHERE id=?", pageCount, openedAt, b.id);
             runOnUiThread(
                 () -> {
+                  openingReady = false;
                   if (isDestroyed() || token != requestId) {
                     try {
                       a.close();
@@ -4592,45 +4674,58 @@ public final class Main extends Activity {
                     }
                     return;
                   }
+                  retriedCorruptBooks.remove(b.id);
                   boolean bgDownloading = DownloadService.isRunning();
                   loadingBook = bgDownloading;
                   scanMessage =
                       bgDownloading
                           ? DownloadService.currentBanner()
-                          : (scanning.isEmpty() ? "" : "책과 표지를 확인하고 있습니다…");
+                          : (DownloadService.isScanning() ? DownloadService.currentScanBanner() : "");
                   if (reader != null) reader.close();
                   grid = null;
+                  gridCovers = null;
+                  gridAdapter = null;
+                  gridVolumes = false;
                   shelfList = null;
                   sectionAdapter = null;
                   scanBanner = null;
                   readerStatusBar = null;
                   readerStatusText = null;
                   frame.removeAllViews();
+                  b.pages = pageCount;
+                  b.opened = openedAt;
                   reader = new Reader(this, a, b);
                   frame.addView(reader, -1, -1);
                   volumeHint = null;
                   clearReaderMenuRefs();
                   immersive();
                   showVolumeHintIfPending(b);
-                  b.pages = a.pages.size();
-                  b.opened = System.currentTimeMillis();
-                  db.exec(
-                      "UPDATE books SET pages=?,opened=? WHERE id=?",
-                      b.pages,
-                      b.opened,
-                      b.id);
                   reader.save();
                 });
           } catch (Exception e) {
+            boolean recoverCorrupt =
+                openedFromRemoteCache
+                    && !(e instanceof InterruptedIOException)
+                    && retriedCorruptBooks.add(b.id);
+            if (recoverCorrupt) {
+              RemoteBooks.delete(this, RemoteBooks.fileName(b.url));
+              WebDav.Cache.invalidate(this, b.url);
+            }
             runOnUiThread(
                 () -> {
+                  openingReady = false;
                   if (isDestroyed() || token != requestId) return;
+                  if (recoverCorrupt) {
+                    toast("손상된 보관본을 정리하고 다시 받습니다…");
+                    open(b);
+                    return;
+                  }
                   boolean bgDownloading = DownloadService.isRunning();
                   loadingBook = bgDownloading;
                   scanMessage =
                       bgDownloading
                           ? DownloadService.currentBanner()
-                          : (scanning.isEmpty() ? "" : "책과 표지를 확인하고 있습니다…");
+                          : (DownloadService.isScanning() ? DownloadService.currentScanBanner() : "");
                   updateScanBanner();
                   if (e instanceof InterruptedIOException) return;
                   alert("책을 열 수 없습니다", Library.reason(e));
@@ -5425,6 +5520,7 @@ public final class Main extends Activity {
                 new String[] {current.grp})) {
       while (c.moveToNext()) loaded.add(new Library.Book(c));
     }
+    loaded = Order.deduplicateBooks(loaded, RemoteBooks.downloadedNames(this));
     Order.sortBooks(loaded);
     if (!loaded.isEmpty()) groups.put(current.grp, loaded);
     return loaded;
@@ -5622,14 +5718,14 @@ public final class Main extends Activity {
       scanMessage =
           DownloadService.isScanning() ? DownloadService.currentScanBanner() : "";
       updateScanBanner();
-      if (DownloadService.consumePendingRefresh() && reader == null && db != null) {
-        refreshRemoteEntries();
-      }
-      long openId = DownloadService.consumePendingOpenBookId();
-      if (openId > 0 && db != null && (reader == null || reader.book.id != openId)) {
-        Library.Book doneBook = db.get(openId);
-        if (doneBook != null && RemoteBooks.has(this, doneBook.url)) open(doneBook);
-      }
+    }
+    if (DownloadService.consumePendingRefresh() && reader == null && db != null) {
+      refreshRemoteEntries();
+    }
+    long openId = DownloadService.consumePendingOpenBookId();
+    if (openId > 0 && db != null && (reader == null || reader.book.id != openId)) {
+      Library.Book doneBook = db.get(openId);
+      if (doneBook != null && RemoteBooks.has(this, doneBook.url)) open(doneBook);
     }
     if (DownloadService.consumePendingScanRefresh() && reader == null && db != null) {
       library(true);

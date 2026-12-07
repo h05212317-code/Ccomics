@@ -13,7 +13,48 @@ final class Reader extends View {
   final Main host;
   final Archive archive;
   final Library.Book book;
-  final ExecutorService io = Executors.newSingleThreadExecutor();
+  static final class PriorityTask implements Runnable, Comparable<PriorityTask> {
+    final int priority;
+    final long seq;
+    final Runnable task;
+
+    PriorityTask(int priority, long seq, Runnable task) {
+      this.priority = priority;
+      this.seq = seq;
+      this.task = task;
+    }
+
+    public void run() {
+      task.run();
+    }
+
+    public int compareTo(PriorityTask o) {
+      int c = Integer.compare(this.priority, o.priority);
+      return c != 0 ? c : Long.compare(this.seq, o.seq);
+    }
+  }
+
+  final java.util.concurrent.atomic.AtomicLong taskSeq = new java.util.concurrent.atomic.AtomicLong();
+  final ThreadPoolExecutor io =
+      new ThreadPoolExecutor(
+          2,
+          2,
+          15L,
+          TimeUnit.SECONDS,
+          new PriorityBlockingQueue<>(),
+          r -> {
+            Thread t = new Thread(r, "ccomics-reader");
+            t.setDaemon(true);
+            return t;
+          });
+
+  void submitIo(int priority, Runnable task) {
+    if (closed || io.isShutdown()) return;
+    try {
+      io.execute(new PriorityTask(priority, taskSeq.getAndIncrement(), task));
+    } catch (RejectedExecutionException ignored) {
+    }
+  }
   final LruCache<Integer, Bitmap> images =
       new LruCache<Integer, Bitmap>(
           (int) Math.min(72L << 20, Runtime.getRuntime().maxMemory() / 4)) {
@@ -24,6 +65,8 @@ final class Reader extends View {
   final Set<Integer> loading = new HashSet<>();
   final Set<Integer> probingMeta = new HashSet<>();
   final Map<Integer, String> errors = new HashMap<>();
+  final RectF drawRect = new RectF();
+  final Matrix shadowMatrix = new Matrix();
   final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
   final GestureDetector immediateTaps, centerDoubleTaps;
   GestureDetector activeTaps;
@@ -58,14 +101,17 @@ final class Reader extends View {
       return;
     checking = true;
     final int start = checked, end = Math.min(count(), start + 8);
-    io.execute(
+    submitIo(
+        3,
         () -> {
           BitSet found = new BitSet();
-          for (int i = start; i < end; i++)
+          for (int i = start; i < end; i++) {
+            if (closed) return;
             try {
               if (archive.landscape(i)) found.set(i);
             } catch (Exception ignored) {
             }
+          }
           post(
               () -> {
                 if (closed) return;
@@ -356,12 +402,18 @@ final class Reader extends View {
     book.opened = System.currentTimeMillis();
     int[] s = spread(page);
     book.done |= s[s.length - 1] == count() - 1 && count() > 0;
-    host.db.exec(
-        "UPDATE books SET page=?,opened=?,done=? WHERE id=?",
-        page,
-        book.opened,
-        book.done ? 1 : 0,
-        book.id);
+    final int savedPage = page;
+    final long savedOpened = book.opened;
+    final int savedDone = book.done ? 1 : 0;
+    final long savedId = book.id;
+    host.worker.execute(
+        () ->
+            host.db.exec(
+                "UPDATE books SET page=?,opened=?,done=? WHERE id=?",
+                savedPage,
+                savedOpened,
+                savedDone,
+                savedId));
     host.readerStatus();
   }
 
@@ -380,6 +432,10 @@ final class Reader extends View {
   }
 
   void request(int i) {
+    request(i, 1);
+  }
+
+  void request(int i, int priority) {
     if (i < 0
         || i >= count()
         || closed
@@ -387,8 +443,10 @@ final class Reader extends View {
         || errors.containsKey(i)
         || !loading.add(i)) return;
     final int w = Math.max(1000, getWidth()), h = Math.max(1400, getHeight());
-    io.execute(
+    submitIo(
+        priority,
         () -> {
+          if (closed) return;
           try {
             Bitmap b = archive.decode(i, w, h);
             post(() -> pageDecoded(i, b));
@@ -427,8 +485,10 @@ final class Reader extends View {
           meta.name, meta.format, meta.bytes, decoded.getWidth(), decoded.getHeight());
     }
     if (!closed && !loading.contains(i) && probingMeta.add(i)) {
-      io.execute(
+      submitIo(
+          3,
           () -> {
+            if (closed) return;
             try {
               archive.probeMeta(i);
             } catch (Exception ignored) {
@@ -472,7 +532,8 @@ final class Reader extends View {
     c.save();
     c.clipRect(l, 0, r, h);
     paint.setColor(-1);
-    c.drawBitmap(b, null, new RectF(left, top, left + bw, top + bh), paint);
+    drawRect.set(left, top, left + bw, top + bh);
+    c.drawBitmap(b, null, drawRect, paint);
     c.restore();
   }
 
@@ -530,13 +591,18 @@ final class Reader extends View {
     int[] current = spread(page);
     int after = current[current.length - 1] + 1, before = current[0] - 1;
     int[] next = after < count() ? spread(after) : PageWindow.NONE;
+    int after2 = next.length > 0 ? next[next.length - 1] + 1 : count();
+    int[] next2 = after2 < count() ? spread(after2) : PageWindow.NONE;
     int[] previous = before >= 0 ? spread(before) : PageWindow.NONE;
-    window.plan(current, next, previous);
-    for (int[] group : new int[][] {current, next, previous})
-      for (int i : group) {
+    window.plan(current, next, next2, previous);
+    int[][] groups = {current, next, previous, next2};
+    int[] priorities = {0, 1, 1, 2};
+    for (int g = 0; g < groups.length; g++) {
+      for (int i : groups[g]) {
         if (errors.containsKey(i)) window.loaded(i, null);
-        else request(i);
+        else request(i, priorities[g]);
       }
+    }
     window.present(current);
   }
 
@@ -568,7 +634,8 @@ final class Reader extends View {
       b.drawColor(paper);
       paint.setColor(-1);
       paint.setAlpha(180);
-      b.drawBitmap(front, null, new RectF(0, 0, leaf, h), paint);
+      drawRect.set(0, 0, leaf, h);
+      b.drawBitmap(front, null, drawRect, paint);
       paint.setAlpha(255);
     }
     leavesReady = true;
@@ -646,9 +713,9 @@ final class Reader extends View {
         new LinearGradient(
             ridge, 0, ridge + side * extent, 0, 0x58000000, 0, Shader.TileMode.CLAMP));
     c.save();
-    Matrix shadow = new Matrix();
-    shadow.setSkew(side * slant / h, 0, ridge, touchAnchor * h);
-    c.concat(shadow);
+    shadowMatrix.reset();
+    shadowMatrix.setSkew(side * slant / h, 0, ridge, touchAnchor * h);
+    c.concat(shadowMatrix);
     c.drawRect(
         Math.min(ridge, ridge + side * extent),
         0,
@@ -723,12 +790,13 @@ final class Reader extends View {
     c.drawColor(paper);
     float top = -scrollY;
     for (int i = page; i < count() && top < getHeight(); i++) {
-      request(i);
+      request(i, 0);
       Bitmap b = images.get(i);
       float h = itemHeight(i);
       if (b != null) {
         paint.setColor(-1);
-        c.drawBitmap(b, null, new RectF(0, top, getWidth(), top + h), paint);
+        drawRect.set(0, top, getWidth(), top + h);
+        c.drawBitmap(b, null, drawRect, paint);
       } else {
         paint.setColor(-1);
         paint.setTextSize(host.dp(14));
@@ -741,8 +809,9 @@ final class Reader extends View {
       }
       top += h;
     }
-    request(page - 1);
-    request(page + 1);
+    request(page - 1, 1);
+    request(page + 1, 1);
+    request(page + 2, 2);
   }
 
   public void computeScroll() {
@@ -1042,14 +1111,23 @@ final class Reader extends View {
     cancelEdgeLongPress();
     cancelTurn();
     fling.abortAnimation();
-    io.execute(
-        () -> {
-          try {
-            archive.close();
-          } catch (Exception ignored) {
-          }
-        });
+    io.getQueue().clear();
     io.shutdown();
+    Thread closer =
+        new Thread(
+            () -> {
+              try {
+                io.awaitTermination(3, TimeUnit.SECONDS);
+              } catch (InterruptedException ignored) {
+              }
+              try {
+                archive.close();
+              } catch (Exception ignored) {
+              }
+            },
+            "ccomics-reader-close");
+    closer.setDaemon(true);
+    closer.start();
     images.evictAll();
     window.clear();
     front = null;

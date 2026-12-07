@@ -546,7 +546,7 @@ public class RemoteBooksTest {
 
   @Test
   public void pikpakConcurrencySettingsAnd429RedirectDownload() throws Exception {
-    assertEquals(6, RemoteBooks.parallelFor("https://dav.pikpak.ai/a.zip"));
+    assertEquals(8, RemoteBooks.parallelFor("https://dav.pikpak.ai/a.zip"));
     assertEquals(RemoteBooks.PIKPAK_PIECE, RemoteBooks.pieceFor("https://dav.pikpak.ai/a.zip"));
     assertEquals(RemoteBooks.PARALLEL, RemoteBooks.parallelFor("https://pc.ts.net/ccomics/a.zip"));
     assertEquals(RemoteBooks.PIECE, RemoteBooks.pieceFor("https://pc.ts.net/ccomics/a.zip"));
@@ -653,6 +653,146 @@ public class RemoteBooksTest {
       assertFalse(pending.isEmpty());
     } finally {
       RemoteBooks.clear(host);
+    }
+  }
+
+  @Test
+  public void restartsOnMidDownloadReplacementAndRejectsCorruptZip() throws Exception {
+    // 1) 다운로드 도중 같은 이름의 ZIP이 교체(ETag/크기 변경)되면 혼합본 대신 새 버전으로 처음부터 다시 받는다.
+    byte[] v1 = makeTinyZip("v1", 2_600_000);
+    byte[] v2 = makeTinyZip("v2", 2_800_000);
+    java.util.concurrent.atomic.AtomicBoolean switched =
+        new java.util.concurrent.atomic.AtomicBoolean();
+    MockWebServer s = new MockWebServer();
+    s.setDispatcher(
+        new Dispatcher() {
+          public MockResponse dispatch(RecordedRequest r) {
+            String range = r.getHeader("Range");
+            boolean isProbe = "bytes=0-0".equals(range);
+            byte[] src = switched.get() ? v2 : v1;
+            String etag = switched.get() ? "\"etag-v2\"" : "\"etag-v1\"";
+            if (!isProbe && !switched.get() && range != null && range.startsWith("bytes=2097152-")) {
+              // 두 번째 조각 요청 시점에 서버 파일이 v2로 교체된 상황 시뮬레이션
+              switched.set(true);
+              src = v2;
+              etag = "\"etag-v2\"";
+            }
+            return range(src, r, 512_000).setHeader("ETag", etag);
+          }
+        });
+    s.start();
+    Context ctx = RuntimeEnvironment.getApplication();
+    RemoteBooks.clear(ctx);
+    String url = s.url("/pikpak/onepiece116.zip").toString();
+    try {
+      File saved = RemoteBooks.download(ctx, url, "", quiet());
+      assertArrayEquals("should restart and save intact v2", v2, java.nio.file.Files.readAllBytes(saved.toPath()));
+      Archive.verifyZipFile(saved);
+    } finally {
+      RemoteBooks.clear(ctx);
+      s.shutdown();
+    }
+
+    // 2) 끝부분(EOCD)만 살아 있고 중앙 디렉터리가 망가진 ZIP은 보관함(.zip)으로 저장되지 않고 거부된다.
+    byte[] broken = Arrays.copyOf(v1, v1.length);
+    for (int i = broken.length - 500; i < broken.length - 30; i++) broken[i] = 0;
+    MockWebServer badServer = new MockWebServer();
+    badServer.setDispatcher(
+        new Dispatcher() {
+          public MockResponse dispatch(RecordedRequest r) {
+            return range(broken, r, 512_000);
+          }
+        });
+    badServer.start();
+    String badUrl = badServer.url("/pikpak/corrupt116.zip").toString();
+    try {
+      try {
+        RemoteBooks.download(ctx, badUrl, "", quiet());
+        fail("corrupt zip should be rejected before saving");
+      } catch (IOException expected) {
+        assertFalse("corrupt file must not enter remote-books", RemoteBooks.has(ctx, badUrl));
+      }
+    } finally {
+      RemoteBooks.clear(ctx);
+      badServer.shutdown();
+    }
+  }
+
+  private static byte[] makeTinyZip(String tag, int padBytes) throws Exception {
+    android.graphics.Bitmap bmp =
+        android.graphics.Bitmap.createBitmap(8, 8, android.graphics.Bitmap.Config.ARGB_8888);
+    ByteArrayOutputStream png = new ByteArrayOutputStream();
+    bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, png);
+    bmp.recycle();
+    byte[] filler = new byte[padBytes];
+    new Random(tag.hashCode()).nextBytes(filler);
+    ByteArrayOutputStream sink = new ByteArrayOutputStream();
+    try (ZipArchiveOutputStream zos = new ZipArchiveOutputStream(sink)) {
+      BundleTest.put(zos, "001_" + tag + ".png", png.toByteArray(), true);
+      BundleTest.put(zos, "002_" + tag + ".jpg", filler, true);
+    }
+    return sink.toByteArray();
+  }
+
+  @Test
+  public void localVsRemoteDeduplicationPrefersLocalWhenSameAndLargerWhenDifferent() throws Exception {
+    Context ctx = RuntimeEnvironment.getApplication();
+    try (Library lib = new Library(ctx)) {
+      lib.exec("INSERT INTO sources(id,url,user,secret) VALUES(1,'content://local/','','')");
+      lib.exec("INSERT INTO sources(id,url,user,secret) VALUES(2,'https://dav.pikpak.ai/Comics/','','')");
+      long mb = 1L << 20;
+      // 1) 같은 파일(지문 동일): 내부 100MB vs 픽팍 100MB -> 내부 우선
+      lib.exec(
+          "INSERT INTO books(source,url,title,series,grp,size,changed,seen,pages,fingerprint) VALUES"
+              + "(1,'content://local/op115','원피스 115권','원피스','series:원피스',?,1,1,180,'fp-same'),"
+              + "(2,'https://dav.pikpak.ai/Comics/op115.zip','원피스 115권','원피스','series:원피스',?,1,1,180,'fp-same')",
+          100 * mb,
+          100 * mb);
+      // 2) 다른 파일: 내부 100MB vs 픽팍 106MB -> 크기 큰 픽팍 106MB 우선
+      lib.exec(
+          "INSERT INTO books(source,url,title,series,grp,size,changed,seen,pages,fingerprint) VALUES"
+              + "(1,'content://local/op116','원피스 116','원피스','series:원피스',?,1,1,180,'fp-local-100'),"
+              + "(2,'https://dav.pikpak.ai/Comics/op116.zip','원피스 116','원피스','series:원피스',?,1,1,192,'fp-pik-106')",
+          100 * mb,
+          106 * mb);
+      // 3) 본편 vs 외전: 별개 권이므로 중복 제거하지 않음
+      lib.exec(
+          "INSERT INTO books(source,url,title,series,grp,size,changed,seen,pages,fingerprint) VALUES"
+              + "(2,'https://dav.pikpak.ai/Comics/op116_side.zip','원피스 116권 [외전]','원피스','series:원피스',?,1,1,40,'fp-side')",
+          25 * mb);
+
+      List<Library.Book> deduped = Order.deduplicateBooks(lib.books(), Collections.emptySet());
+      assertEquals(3, deduped.size());
+      Map<String, Library.Book> byKey = new HashMap<>();
+      for (Library.Book b : deduped) byKey.put(Order.dedupVolumeKey(b), b);
+      assertEquals("content://local/op115", byKey.get("n:115:권:").url);
+      assertEquals("https://dav.pikpak.ai/Comics/op116.zip", byKey.get("n:116:권:").url);
+      assertEquals(106 * mb, byKey.get("n:116:권:").size);
+      assertNotNull(byKey.get("n:116:권:[외전]"));
+
+      // 4) 3일 뒤 픽팍 원피스 116.zip을 110MB로 교체 -> 대조 후 110MB 픽팍 선택
+      lib.exec(
+          "UPDATE books SET size=?,fingerprint='fp-pik-110' WHERE url='https://dav.pikpak.ai/Comics/op116.zip'",
+          110 * mb);
+      List<Library.Book> afterUpgrade = Order.deduplicateBooks(lib.books(), Collections.emptySet());
+      Library.Book op116 = null;
+      for (Library.Book b : afterUpgrade)
+        if ("n:116:권:".equals(Order.dedupVolumeKey(b))) op116 = b;
+      assertNotNull(op116);
+      assertEquals("https://dav.pikpak.ai/Comics/op116.zip", op116.url);
+      assertEquals(110 * mb, op116.size);
+
+      // 5) 픽팍이 내부보다 작은 95MB로 바뀌면 내부 100MB 선택
+      lib.exec(
+          "UPDATE books SET size=?,fingerprint='fp-pik-95' WHERE url='https://dav.pikpak.ai/Comics/op116.zip'",
+          95 * mb);
+      List<Library.Book> afterShrink = Order.deduplicateBooks(lib.books(), Collections.emptySet());
+      op116 = null;
+      for (Library.Book b : afterShrink)
+        if ("n:116:권:".equals(Order.dedupVolumeKey(b))) op116 = b;
+      assertNotNull(op116);
+      assertEquals("content://local/op116", op116.url);
+      assertEquals(100 * mb, op116.size);
     }
   }
 }

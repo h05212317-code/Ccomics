@@ -10,6 +10,7 @@ import java.nio.channels.*;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import okhttp3.*;
 import org.xmlpull.v1.XmlPullParser;
@@ -18,12 +19,117 @@ import org.xmlpull.v1.XmlPullParser;
 final class WebDav {
   static final String PIKPAK_DEFAULT_URL = "https://dav.pikpak.ai/";
 
-  static final OkHttpClient CLIENT =
-      new OkHttpClient.Builder()
-          .connectTimeout(12, TimeUnit.SECONDS)
-          .readTimeout(30, TimeUnit.SECONDS)
-          .retryOnConnectionFailure(true)
-          .build();
+  static final OkHttpClient CLIENT;
+
+  static {
+    Dispatcher d = new Dispatcher();
+    d.setMaxRequests(64);
+    d.setMaxRequestsPerHost(12);
+    CLIENT =
+        new OkHttpClient.Builder()
+            .dispatcher(d)
+            .connectionPool(new ConnectionPool(16, 5, TimeUnit.MINUTES))
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build();
+  }
+
+  /** WebDAV 302 리디렉션으로 얻은 CDN 직링크 캐시(같은 파일 재접속 시 게이트웨이 왕복 생략). */
+  static final class DirectTarget {
+    final String directUrl;
+    final boolean needsAuth;
+    final String etag;
+    final String lastMod;
+    final long size;
+    final long expiresAt;
+
+    DirectTarget(
+        String directUrl, boolean needsAuth, String etag, String lastMod, long size, long ttlMs) {
+      this.directUrl = directUrl;
+      this.needsAuth = needsAuth;
+      this.etag = etag == null ? "" : etag;
+      this.lastMod = lastMod == null ? "" : lastMod;
+      this.size = size;
+      this.expiresAt = System.currentTimeMillis() + ttlMs;
+    }
+
+    boolean alive() {
+      return System.currentTimeMillis() < expiresAt;
+    }
+  }
+
+  private static final long DIRECT_TTL_MS = 8L * 60L * 1000L;
+  private static final ConcurrentHashMap<String, DirectTarget> DIRECT_CACHE =
+      new ConcurrentHashMap<>();
+
+  static void rememberDirect(
+      String origUrl, String directUrl, boolean needsAuth, String etag, String lastMod, long size) {
+    if (origUrl == null || directUrl == null || origUrl.isEmpty() || directUrl.isEmpty()) return;
+    if (DIRECT_CACHE.size() > 256) {
+      long now = System.currentTimeMillis();
+      DIRECT_CACHE.entrySet().removeIf(e -> e.getValue().expiresAt <= now);
+      if (DIRECT_CACHE.size() > 256) DIRECT_CACHE.clear();
+    }
+    DIRECT_CACHE.put(
+        origUrl, new DirectTarget(directUrl, needsAuth, etag, lastMod, size, DIRECT_TTL_MS));
+  }
+
+  static DirectTarget cachedDirect(String origUrl) {
+    if (origUrl == null || origUrl.isEmpty()) return null;
+    DirectTarget t = DIRECT_CACHE.get(origUrl);
+    if (t == null) return null;
+    if (!t.alive()) {
+      DIRECT_CACHE.remove(origUrl, t);
+      return null;
+    }
+    return t;
+  }
+
+  static void forgetDirect(String origUrl) {
+    if (origUrl != null && !origUrl.isEmpty()) DIRECT_CACHE.remove(origUrl);
+  }
+
+  static boolean sameHostUrl(String a, String b) {
+    HttpUrl ua = HttpUrl.parse(a), ub = HttpUrl.parse(b);
+    return ua != null
+        && ub != null
+        && ua.host().equalsIgnoreCase(ub.host())
+        && ua.port() == ub.port()
+        && ua.scheme().equalsIgnoreCase(ub.scheme());
+  }
+
+  static long parseContentRangeTotal(String cr) {
+    if (cr == null) return -1;
+    int slash = cr.lastIndexOf('/');
+    if (slash < 0) return -1;
+    try {
+      long v = Long.parseLong(cr.substring(slash + 1).trim());
+      return v > 0 ? v : -1;
+    } catch (NumberFormatException e) {
+      return -1;
+    }
+  }
+
+  /** Content-Range: bytes start-end/total 에서 {start, end, total} 을 파싱한다. 형식이 다르면 null. */
+  static long[] parseContentRange(String cr) {
+    if (cr == null) return null;
+    String s = cr.trim();
+    if (!s.regionMatches(true, 0, "bytes ", 0, 6)) return null;
+    int dash = s.indexOf('-', 6);
+    int slash = s.indexOf('/', Math.max(6, dash + 1));
+    if (dash < 7 || slash < dash + 2) return null;
+    try {
+      long start = Long.parseLong(s.substring(6, dash).trim());
+      long end = Long.parseLong(s.substring(dash + 1, slash).trim());
+      String totStr = s.substring(slash + 1).trim();
+      long total = "*".equals(totStr) ? -1L : Long.parseLong(totStr);
+      if (start < 0 || end < start) return null;
+      return new long[] {start, end, total};
+    } catch (NumberFormatException e) {
+      return null;
+    }
+  }
 
   static boolean isUrl(String url) {
     return url != null && (url.startsWith("https://") || url.startsWith("http://"));
@@ -86,7 +192,7 @@ final class WebDav {
   /** 폴더 바로 아래 항목을 돌려준다(폴더 자신은 뺀다). 429/일시 오류는 짧게 재시도한다. */
   static List<Entry> list(String dirUrl, String auth) throws IOException {
     HttpUrl base = HttpUrl.get(dirUrl.endsWith("/") ? dirUrl : dirUrl + "/");
-    for (int attempt = 0; attempt < 3; attempt++) {
+    for (int attempt = 0; attempt < 4; attempt++) {
       Request.Builder req =
           new Request.Builder()
               .url(base)
@@ -94,7 +200,7 @@ final class WebDav {
               .method("PROPFIND", RequestBody.create(PROPFIND, XML));
       if (!auth.isEmpty()) req.header("Authorization", auth);
       try (Response res = call(req.build())) {
-        if ((res.code() == 429 || res.code() == 503) && attempt < 2) {
+        if ((res.code() == 429 || res.code() == 503) && attempt < 3) {
           sleepRetry(res, attempt);
           continue;
         }
@@ -284,6 +390,16 @@ final class WebDav {
     static final int CHUNK = 64 << 10, LOOK = 8;
     static final long BUDGET = 1536L << 20;
     static final Map<String, Cache> OPEN = new HashMap<>();
+    private static final ConcurrentHashMap<String, Object> KEY_LOCKS = new ConcurrentHashMap<>();
+    private static volatile long lastPruneAt;
+
+    static String keyFor(String url) {
+      return Integer.toHexString(url.hashCode()) + "-" + Integer.toHexString(url.length());
+    }
+
+    static Object keyLock(String key) {
+      return KEY_LOCKS.computeIfAbsent(key, k -> new Object());
+    }
 
     final String url, auth, key, stamp;
     volatile String directUrl;
@@ -312,18 +428,46 @@ final class WebDav {
 
     static Cache open(android.content.Context ctx, String url, String auth, long knownSize)
         throws IOException {
-      String key = Integer.toHexString(url.hashCode()) + "-" + Integer.toHexString(url.length());
-      synchronized (OPEN) {
-        Cache c = OPEN.get(key);
-        if (c != null) {
-          c.refs++;
-          return c;
+      String key = keyFor(url);
+      // 서로 다른 파일의 네트워크 fetchTail은 전역 OPEN 잠금 밖에서 완전 병렬로 실행한다.
+      synchronized (keyLock(key)) {
+        synchronized (OPEN) {
+          Cache c = OPEN.get(key);
+          if (c != null) {
+            c.refs++;
+            return c;
+          }
         }
-        c = new Cache(dir(ctx), url, auth, key, knownSize);
-        c.refs = 1;
-        OPEN.put(key, c);
-        prune(dir(ctx));
-        return c;
+        File d = dir(ctx);
+        Cache fresh = new Cache(d, url, auth, key, knownSize);
+        synchronized (OPEN) {
+          fresh.refs = 1;
+          OPEN.put(key, fresh);
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastPruneAt >= 30_000L) {
+          lastPruneAt = now;
+          synchronized (OPEN) {
+            prune(d);
+          }
+        }
+        return fresh;
+      }
+    }
+
+    /** 같은 이름의 원격 파일이 교체됐을 때 열려 있지 않은 스트리밍 임시 캐시와 직링크 캐시를 비운다. */
+    static void invalidate(android.content.Context ctx, String url) {
+      if (url == null || url.isEmpty()) return;
+      forgetDirect(url);
+      if (ctx == null) return;
+      String key = keyFor(url);
+      synchronized (keyLock(key)) {
+        synchronized (OPEN) {
+          if (OPEN.containsKey(key)) return;
+        }
+        File d = dir(ctx);
+        new File(d, key + ".part").delete();
+        new File(d, key + ".map").delete();
       }
     }
 
@@ -415,31 +559,20 @@ final class WebDav {
     }
 
     private static boolean sameHost(String a, String b) {
-      HttpUrl ua = HttpUrl.parse(a), ub = HttpUrl.parse(b);
-      return ua != null
-          && ub != null
-          && ua.host().equalsIgnoreCase(ub.host())
-          && ua.port() == ub.port()
-          && ua.scheme().equalsIgnoreCase(ub.scheme());
+      return sameHostUrl(a, b);
     }
 
     private static TailResult makeTail(String origUrl, Response res, byte[] tail, long total, String lastMod) {
       String resolved = res.request().url().toString();
       boolean keepAuth = sameHost(origUrl, resolved);
       String lm = lastMod != null && !lastMod.isEmpty() ? lastMod : res.header("Last-Modified", "");
-      return new TailResult(tail, total, total + "|" + lm, resolved, keepAuth);
+      String etag = res.header("ETag", "");
+      rememberDirect(origUrl, resolved, keepAuth, etag, lm, total);
+      return new TailResult(tail, total, total + "|" + etag + "|" + lm, resolved, keepAuth);
     }
 
     private static long parseContentRangeTotal(String cr) {
-      if (cr == null) return -1;
-      int slash = cr.lastIndexOf('/');
-      if (slash < 0) return -1;
-      try {
-        long v = Long.parseLong(cr.substring(slash + 1).trim());
-        return v > 0 ? v : -1;
-      } catch (NumberFormatException e) {
-        return -1;
-      }
+      return WebDav.parseContentRangeTotal(cr);
     }
 
     private static TailResult fetchTail(String url, String auth, long knownSize) throws IOException {
@@ -769,10 +902,12 @@ final class WebDav {
     }
 
     void release() {
-      // 같은 책을 곧바로 다시 열어도 기록이 다 남은 뒤 열리도록 정리 전체를 OPEN 잠금 안에서 한다.
-      synchronized (OPEN) {
-        if (--refs > 0) return;
-        OPEN.remove(key);
+      // 같은 키의 재열기만 직렬화하고, 다른 파일의 open()을 막지 않도록 전역 OPEN 잠금 밖에서 정리한다.
+      synchronized (keyLock(key)) {
+        synchronized (OPEN) {
+          if (--refs > 0) return;
+          OPEN.remove(key);
+        }
         Call c;
         Thread w;
         synchronized (this) {
@@ -795,6 +930,363 @@ final class WebDav {
           }
         }
       }
+    }
+  }
+
+  /**
+   * 표지·쪽수 색인 전용 무디스크(메모리) 부분 읽기 채널.
+   * 디스크 .part/.map 생성, 전역 잠금, 종료 스레드 없이 끝 64KB(목차)와 정확한 표지 바이트 범위만 읽어 속도를 극대화한다.
+   */
+  static final class QuickChannel implements SeekableByteChannel {
+    private static final int TAIL_SPAN = 64 << 10;
+    private static final int READ_WINDOW = 64 << 10;
+    private static final long MAX_MEM_BYTES = 24L << 20;
+
+    private static final class Segment {
+      final long start;
+      final byte[] data;
+
+      Segment(long start, byte[] data) {
+        this.start = start;
+        this.data = data;
+      }
+
+      long end() {
+        return start + data.length;
+      }
+    }
+
+    final String url, auth;
+    volatile String directUrl;
+    volatile boolean directNeedsAuth;
+    final long length;
+    private final List<Segment> segments = new ArrayList<>(4);
+    private long memBytes;
+    private long pos;
+    private boolean open = true;
+
+    QuickChannel(String url, String auth, long knownSize) throws IOException {
+      this.url = url;
+      this.auth = auth == null ? "" : auth;
+      long[] sizeOut = new long[1];
+      byte[] tail = fetchInitialTail(knownSize, sizeOut);
+      this.length = sizeOut[0];
+      addSegment(this.length - tail.length, tail);
+    }
+
+    private void addSegment(long start, byte[] data) {
+      if (data == null || data.length == 0) return;
+      if (memBytes + data.length > MAX_MEM_BYTES && segments.size() > 1) {
+        // 끝 목차 세그먼트(index 0)는 유지하고 오래된 중간 세그먼트만 비운다.
+        while (memBytes + data.length > MAX_MEM_BYTES && segments.size() > 1) {
+          Segment removed = segments.remove(1);
+          memBytes -= removed.data.length;
+        }
+      }
+      segments.add(new Segment(start, data));
+      memBytes += data.length;
+    }
+
+    private byte[] fetchInitialTail(long knownSize, long[] sizeOut) throws IOException {
+      long tailSpan = TAIL_SPAN;
+      // 0) 직링크 캐시가 살아 있고 크기가 일치하면 게이트웨이 302 왕복을 생략한다.
+      DirectTarget cached = cachedDirect(url);
+      if (cached != null && knownSize > 0 && cached.size == knownSize) {
+        long start = Math.max(0L, knownSize - tailSpan);
+        byte[] hit = tryFetchExactRange(cached.directUrl, cached.needsAuth, start, knownSize - 1, knownSize);
+        if (hit != null) {
+          this.directUrl = cached.directUrl;
+          this.directNeedsAuth = cached.needsAuth;
+          sizeOut[0] = knownSize;
+          return hit;
+        }
+        forgetDirect(url);
+      }
+      // 1) PROPFIND로 크기를 이미 알면 명시적 bytes=start-end 1회 요청으로 끝 64KB만 받는다.
+      if (knownSize > 0) {
+        long start = Math.max(0L, knownSize - tailSpan);
+        for (int attempt = 0; attempt < 3; attempt++) {
+          Request.Builder req =
+              new Request.Builder()
+                  .url(url)
+                  .header("Range", "bytes=" + start + "-" + (knownSize - 1));
+          if (!auth.isEmpty()) req.header("Authorization", auth);
+          try (Response res = call(req.build())) {
+            if ((res.code() == 429 || res.code() == 503) && attempt < 2) {
+              sleepRetry(res, attempt);
+              continue;
+            }
+            if (res.code() == 206) {
+              long total = parseContentRangeTotal(res.header("Content-Range", ""));
+              if (total == knownSize) {
+                ResponseBody body = res.body();
+                if (body == null) throw new IOException(targetName(url) + "가 빈 응답을 보냈습니다.");
+                byte[] bytes = body.bytes();
+                recordResolved(res, total);
+                sizeOut[0] = total;
+                return bytes;
+              }
+            } else if (res.code() == 200 && start == 0) {
+              ResponseBody body = res.body();
+              if (body != null && body.contentLength() <= tailSpan) {
+                byte[] all = body.bytes();
+                recordResolved(res, all.length);
+                sizeOut[0] = all.length;
+                return all;
+              }
+            }
+            if (res.code() == 401 || res.code() == 403 || res.code() == 404)
+              throw fail(res.code(), url);
+            break;
+          }
+        }
+      }
+      // 2) suffix range bytes=-65536
+      for (int attempt = 0; attempt < 3; attempt++) {
+        Request.Builder req = new Request.Builder().url(url).header("Range", "bytes=-" + tailSpan);
+        if (!auth.isEmpty()) req.header("Authorization", auth);
+        try (Response res = call(req.build())) {
+          if ((res.code() == 429 || res.code() == 503) && attempt < 2) {
+            sleepRetry(res, attempt);
+            continue;
+          }
+          if (res.code() == 206) {
+            long total = parseContentRangeTotal(res.header("Content-Range", ""));
+            if (total > 0) {
+              ResponseBody body = res.body();
+              if (body == null) throw new IOException(targetName(url) + "가 빈 응답을 보냈습니다.");
+              byte[] bytes = body.bytes();
+              recordResolved(res, total);
+              sizeOut[0] = total;
+              return bytes;
+            }
+          }
+          if (res.code() == 200 && res.body() != null) {
+            long cl = res.body().contentLength();
+            if (cl > 0 && cl <= tailSpan) {
+              byte[] all = res.body().bytes();
+              recordResolved(res, all.length);
+              sizeOut[0] = all.length;
+              return all;
+            }
+          }
+          if (res.code() == 401 || res.code() == 403 || res.code() == 404)
+            throw fail(res.code(), url);
+          break;
+        }
+      }
+      // 3) 폴백: HEAD 또는 bytes=0-0으로 전체 크기 확인 후 명시적 끝 범위 요청
+      long total = -1;
+      String resolvedUrl = url;
+      boolean resolvedNeedsAuth = true;
+      Request.Builder headReq = new Request.Builder().url(url).head();
+      if (!auth.isEmpty()) headReq.header("Authorization", auth);
+      try (Response res = call(headReq.build())) {
+        if (res.code() == 401 || res.code() == 403 || res.code() == 404)
+          throw fail(res.code(), url);
+        if (res.isSuccessful()) {
+          try {
+            long v = Long.parseLong(res.header("Content-Length", "").trim());
+            if (v > 0) total = v;
+          } catch (NumberFormatException ignored) {
+          }
+          resolvedUrl = res.request().url().toString();
+          resolvedNeedsAuth = sameHostUrl(url, resolvedUrl);
+        }
+      }
+      if (total <= 0) {
+        Request.Builder probe = new Request.Builder().url(url).header("Range", "bytes=0-0");
+        if (!auth.isEmpty()) probe.header("Authorization", auth);
+        try (Response res = call(probe.build())) {
+          if (res.code() == 206) {
+            total = parseContentRangeTotal(res.header("Content-Range", ""));
+            resolvedUrl = res.request().url().toString();
+            resolvedNeedsAuth = sameHostUrl(url, resolvedUrl);
+          } else if (res.code() == 200 && res.body() != null && res.body().contentLength() > 0) {
+            total = res.body().contentLength();
+            resolvedUrl = res.request().url().toString();
+            resolvedNeedsAuth = sameHostUrl(url, resolvedUrl);
+          } else {
+            throw fail(res.code() == 200 ? 416 : res.code(), url);
+          }
+        }
+      }
+      if (total <= 0) throw new IOException(targetName(url) + "가 파일 크기를 알려 주지 않았습니다.");
+      long start = Math.max(0L, total - tailSpan);
+      this.directUrl = resolvedUrl;
+      this.directNeedsAuth = resolvedNeedsAuth;
+      byte[] tail = fetchRangeDirect(start, total - 1);
+      sizeOut[0] = total;
+      return tail;
+    }
+
+    private void recordResolved(Response res, long total) {
+      String resolved = res.request().url().toString();
+      boolean keepAuth = sameHostUrl(url, resolved);
+      this.directUrl = resolved;
+      this.directNeedsAuth = keepAuth;
+      rememberDirect(
+          url,
+          resolved,
+          keepAuth,
+          res.header("ETag", ""),
+          res.header("Last-Modified", ""),
+          total);
+    }
+
+    private byte[] tryFetchExactRange(
+        String targetUrl, boolean useAuth, long start, long end, long expectedTotal)
+        throws IOException {
+      Request.Builder req =
+          new Request.Builder().url(targetUrl).header("Range", "bytes=" + start + "-" + end);
+      if (useAuth && !auth.isEmpty()) req.header("Authorization", auth);
+      try (Response res = call(req.build())) {
+        if (res.code() == 206) {
+          long[] cr = parseContentRange(res.header("Content-Range", ""));
+          if (cr != null && cr[0] == start && (expectedTotal <= 0 || cr[2] == expectedTotal)) {
+            ResponseBody body = res.body();
+            if (body != null) return body.bytes();
+          }
+        } else if (res.code() == 200 && start == 0 && end == expectedTotal - 1) {
+          ResponseBody body = res.body();
+          if (body != null) return body.bytes();
+        }
+        return null;
+      } catch (IOException ignored) {
+        return null;
+      }
+    }
+
+    private byte[] fetchRangeDirect(long start, long end) throws IOException {
+      for (int attempt = 0; attempt < 4; attempt++) {
+        String target = directUrl != null ? directUrl : url;
+        boolean useAuth = directUrl == null || directNeedsAuth;
+        Request.Builder req =
+            new Request.Builder().url(target).header("Range", "bytes=" + start + "-" + end);
+        if (useAuth && !auth.isEmpty()) req.header("Authorization", auth);
+        try (Response res = call(req.build())) {
+          if ((res.code() == 401 || res.code() == 403 || res.code() == 404 || res.code() == 410)
+              && directUrl != null
+              && !directUrl.equals(url)) {
+            directUrl = null;
+            directNeedsAuth = true;
+            forgetDirect(url);
+            continue;
+          }
+          if ((res.code() == 429 || res.code() == 503) && attempt < 3) {
+            sleepRetry(res, attempt);
+            continue;
+          }
+          if (res.code() != 206 && !(res.code() == 200 && start == 0 && end == length - 1))
+            throw fail(res.code() == 200 ? 416 : res.code(), url);
+          if (directUrl == null) recordResolved(res, length);
+          ResponseBody body = res.body();
+          if (body == null) throw new IOException(targetName(url) + "가 빈 응답을 보냈습니다.");
+          return body.bytes();
+        }
+      }
+      throw fail(429, url);
+    }
+
+    private boolean isCovered(long start, long endExclusive) {
+      long cursor = start;
+      while (cursor < endExclusive) {
+        long advanced = cursor;
+        for (int i = 0; i < segments.size(); i++) {
+          Segment s = segments.get(i);
+          if (cursor >= s.start && cursor < s.end()) {
+            if (s.end() > advanced) advanced = s.end();
+          }
+        }
+        if (advanced <= cursor) return false;
+        cursor = advanced;
+      }
+      return true;
+    }
+
+    /** 필요한 정확한 바이트 구간(예: 표지 1장)을 단 1회의 Range 요청으로 메모리에 미리 올려둔다. */
+    synchronized void prefetchRange(long start, long endExclusive) throws IOException {
+      if (!open) throw new ClosedChannelException();
+      long a = Math.max(0L, start);
+      long b = Math.min(length, endExclusive);
+      if (b <= a || isCovered(a, b)) return;
+      // 이미 받은 끝부분과 겹치는 부분은 잘라내 중복 전송을 막는다.
+      for (int i = 0; i < segments.size(); i++) {
+        Segment s = segments.get(i);
+        if (a < s.start && b > s.start && b <= s.end()) b = s.start;
+        else if (a >= s.start && a < s.end() && b > s.end()) a = s.end();
+      }
+      if (b <= a || isCovered(a, b)) return;
+      byte[] data = fetchRangeDirect(a, b - 1);
+      addSegment(a, data);
+    }
+
+    private Segment findSegment(long at) {
+      for (int i = segments.size() - 1; i >= 0; i--) {
+        Segment s = segments.get(i);
+        if (at >= s.start && at < s.end()) return s;
+      }
+      return null;
+    }
+
+    public synchronized int read(ByteBuffer dst) throws IOException {
+      if (!open) throw new ClosedChannelException();
+      if (!dst.hasRemaining()) return 0;
+      if (pos >= length) return -1;
+      int total = 0;
+      while (dst.hasRemaining() && pos < length) {
+        Segment s = findSegment(pos);
+        if (s == null) {
+          long wantEnd = Math.min(length, pos + Math.max(dst.remaining(), READ_WINDOW));
+          // 다음 기존 세그먼트 시작을 넘지 않도록 잘라 중복 수신을 방지한다.
+          for (int i = 0; i < segments.size(); i++) {
+            Segment existing = segments.get(i);
+            if (existing.start > pos && existing.start < wantEnd) wantEnd = existing.start;
+          }
+          byte[] data = fetchRangeDirect(pos, wantEnd - 1);
+          if (data.length == 0) break;
+          s = new Segment(pos, data);
+          addSegment(pos, data);
+        }
+        int off = (int) (pos - s.start);
+        int n = Math.min(dst.remaining(), s.data.length - off);
+        dst.put(s.data, off, n);
+        pos += n;
+        total += n;
+      }
+      return total == 0 ? -1 : total;
+    }
+
+    public int write(ByteBuffer src) {
+      throw new NonWritableChannelException();
+    }
+
+    public synchronized long position() {
+      return pos;
+    }
+
+    public synchronized SeekableByteChannel position(long p) {
+      if (p < 0) throw new IllegalArgumentException();
+      pos = p;
+      return this;
+    }
+
+    public long size() {
+      return length;
+    }
+
+    public SeekableByteChannel truncate(long n) {
+      throw new NonWritableChannelException();
+    }
+
+    public boolean isOpen() {
+      return open;
+    }
+
+    public synchronized void close() {
+      open = false;
+      segments.clear();
+      memBytes = 0;
     }
   }
 

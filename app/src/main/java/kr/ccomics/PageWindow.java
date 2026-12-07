@@ -10,8 +10,12 @@ final class PageWindow<T> {
   private final Set<Integer> wanted = new LinkedHashSet<>();
 
   void plan(int[] current, int[] next, int[] previous) {
+    plan(current, next, NONE, previous);
+  }
+
+  void plan(int[] current, int[] next, int[] next2, int[] previous) {
     wanted.clear();
-    for (int[] spread : new int[][] {current, next, previous, visible})
+    for (int[] spread : new int[][] {current, next, next2, previous, visible})
       for (int page : spread) wanted.add(page);
     pages.keySet().retainAll(wanted);
   }

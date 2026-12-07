@@ -254,4 +254,48 @@ public class DownloadServiceTest {
       s.shutdown();
     }
   }
+
+  @Test
+  public void batchQueueContinuesRemainingVolumesAfterSingleItemFailure() throws Exception {
+    byte[] bytes2 = new byte[1_200_000];
+    byte[] bytes3 = new byte[1_200_000];
+    new Random(81).nextBytes(bytes2);
+    new Random(82).nextBytes(bytes3);
+    MockWebServer s = new MockWebServer();
+    s.setDispatcher(
+        new Dispatcher() {
+          public MockResponse dispatch(RecordedRequest r) {
+            if (r.getPath().contains("missing1")) return new MockResponse().setResponseCode(404);
+            byte[] src = r.getPath().contains("ok2") ? bytes2 : bytes3;
+            return RemoteBooksTest.range(src, r, 512_000);
+          }
+        });
+    s.start();
+    Context ctx = RuntimeEnvironment.getApplication();
+    RemoteBooks.clear(ctx);
+    DownloadService.setListener(null);
+    String u1 = s.url("/pikpak/missing1.zip").toString();
+    String u2 = s.url("/pikpak/ok2.zip").toString();
+    String u3 = s.url("/pikpak/ok3.zip").toString();
+    try {
+      DownloadService.enqueueBatch(
+          ctx,
+          Arrays.asList(
+              new DownloadService.Target(101L, u1, "실패권", ""),
+              new DownloadService.Target(102L, u2, "성공권 2", ""),
+              new DownloadService.Target(103L, u3, "성공권 3", "")));
+      long deadline = System.currentTimeMillis() + 15_000;
+      while (DownloadService.isRunning() && System.currentTimeMillis() < deadline) {
+        Thread.sleep(30);
+      }
+      assertFalse(DownloadService.isRunning());
+      assertFalse(RemoteBooks.has(ctx, u1));
+      assertTrue("second volume should still succeed after first failed", RemoteBooks.has(ctx, u2));
+      assertTrue("third volume should still succeed after first failed", RemoteBooks.has(ctx, u3));
+    } finally {
+      DownloadService.cancelActive(ctx);
+      RemoteBooks.clear(ctx);
+      s.shutdown();
+    }
+  }
 }

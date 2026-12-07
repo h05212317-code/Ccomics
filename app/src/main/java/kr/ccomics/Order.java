@@ -1156,6 +1156,121 @@ final class Order {
     return p == 0 ? natural(a, b) : p;
   }
 
+  /** 서로 다른 저장소(내부 vs PikPak·PC) 사이에서 같은 권인지 판별하는 O(1) 정규화 키. */
+  static String dedupVolumeKey(Library.Book b) {
+    if (b == null) return "";
+    Volume v = volume(b.title);
+    String numText = normalizeNumberText(b.comicNumber);
+    if (numText.isEmpty() && v.number >= 0) numText = v.numberText;
+    String distinct = v.distinctTag.toLowerCase(Locale.ROOT);
+    if (!numText.isEmpty()) {
+      String unit = "화".equals(v.unit) ? "화" : "권";
+      return "n:" + numText + ":" + unit + ":" + distinct;
+    }
+    if (!v.partLabel.isEmpty()) return "p:" + v.partLabel + ":" + distinct;
+    if (!v.rangeLabel.isEmpty()) return "r:" + v.rangeLabel + ":" + distinct;
+    return "t:" + seriesKey(shelfTitle(b.title, true)) + ":" + distinct;
+  }
+
+  /** 두 책이 동일한 파일인지 판별한다(단순 파일명이 아니라 실제 내용 지문 또는 동일 크기 기준). */
+  static boolean isSameBookFile(Library.Book a, Library.Book b) {
+    if (a == null || b == null) return false;
+    boolean hasFpA = a.fingerprint != null && !a.fingerprint.isEmpty();
+    boolean hasFpB = b.fingerprint != null && !b.fingerprint.isEmpty();
+    if (hasFpA && hasFpB) return a.fingerprint.equals(b.fingerprint);
+    return a.size > 0 && a.size == b.size;
+  }
+
+  private static Library.Book pickBestCandidate(
+      List<Library.Book> list, Set<String> downloaded) {
+    Library.Book best = null;
+    for (int i = 0; i < list.size(); i++) {
+      Library.Book cur = list.get(i);
+      if (best == null) {
+        best = cur;
+        continue;
+      }
+      if (isSameBookFile(best, cur)) {
+        boolean bestCached = WebDav.isUrl(best.url) && RemoteBooks.has(downloaded, best.url);
+        boolean curCached = WebDav.isUrl(cur.url) && RemoteBooks.has(downloaded, cur.url);
+        if (!bestCached && curCached) {
+          best = cur;
+        } else if (bestCached == curCached) {
+          if (best.pages == 0 && cur.pages > 0) best = cur;
+          else if (best.pages == cur.pages && cur.id < best.id) best = cur;
+        }
+      } else if (cur.size > best.size) {
+        best = cur;
+      } else if (cur.size == best.size && cur.id < best.id) {
+        best = cur;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * 내부·외부 저장소에 같은 권이 함께 있을 때 표시할 대표 1권을 즉시 고른다.
+   * - 같은 파일(내용 지문 또는 동일 크기)이면 내부 저장소 우선
+   * - 다른 파일이면 파일 크기(size)가 더 큰 쪽 우선(동일 크기는 내부 저장소 우선)
+   * - 같은 저장소(source) 안의 파일끼리는 숨기지 않는다.
+   */
+  static List<Library.Book> deduplicateBooks(List<Library.Book> all, Set<String> downloaded) {
+    if (all == null || all.size() <= 1) return all;
+    Map<String, List<Library.Book>> buckets = new LinkedHashMap<>(all.size() * 2);
+    for (int i = 0; i < all.size(); i++) {
+      Library.Book b = all.get(i);
+      String key = b.grp + "\0" + dedupVolumeKey(b);
+      buckets.computeIfAbsent(key, k -> new ArrayList<>(1)).add(b);
+    }
+    List<Library.Book> out = new ArrayList<>(all.size());
+    for (List<Library.Book> bucket : buckets.values()) {
+      if (bucket.size() == 1) {
+        out.add(bucket.get(0));
+        continue;
+      }
+      long firstSource = bucket.get(0).source;
+      boolean multiSource = false;
+      for (int i = 1; i < bucket.size(); i++) {
+        if (bucket.get(i).source != firstSource) {
+          multiSource = true;
+          break;
+        }
+      }
+      if (!multiSource) {
+        out.addAll(bucket);
+        continue;
+      }
+      List<Library.Book> locals = null;
+      List<Library.Book> remotes = null;
+      for (int i = 0; i < bucket.size(); i++) {
+        Library.Book b = bucket.get(i);
+        if (Library.external(b)) {
+          if (remotes == null) remotes = new ArrayList<>(2);
+          remotes.add(b);
+        } else {
+          if (locals == null) locals = new ArrayList<>(2);
+          locals.add(b);
+        }
+      }
+      if (locals != null && remotes != null) {
+        Library.Book bestLocal = pickBestCandidate(locals, downloaded);
+        Library.Book bestRemote = pickBestCandidate(remotes, downloaded);
+        if (isSameBookFile(bestLocal, bestRemote)) {
+          out.add(bestLocal);
+        } else if (bestRemote.size > bestLocal.size) {
+          out.add(bestRemote);
+        } else {
+          out.add(bestLocal);
+        }
+      } else if (locals != null) {
+        out.add(pickBestCandidate(locals, downloaded));
+      } else if (remotes != null) {
+        out.add(pickBestCandidate(remotes, downloaded));
+      }
+    }
+    return out;
+  }
+
   /** 정규식·부분 문자열 할당 없이 자연 정렬을 수행한다. */
   static int natural(String a, String b) {
     int i = 0, j = 0, al = a.length(), bl = b.length();

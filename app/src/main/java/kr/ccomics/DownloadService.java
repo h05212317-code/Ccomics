@@ -264,6 +264,20 @@ public final class DownloadService extends Service {
     }
   }
 
+  /** 다운로드가 진행 중이면 표지·폴더 스캔 워커가 잠시 양보해 대역폭·PikPak 429 충돌을 없앤다. */
+  static void waitIfDownloadActive() {
+    synchronized (LOCK) {
+      while (active != null && active.running && !active.stopAll) {
+        try {
+          LOCK.wait(500L);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          return;
+        }
+      }
+    }
+  }
+
   static boolean isWaitingToOpen() {
     synchronized (LOCK) {
       return active != null && active.running && active.openBookId > 0;
@@ -347,7 +361,7 @@ public final class DownloadService extends Service {
             break;
           }
         }
-        if (cur.current != null) {
+        if (cur.current != null && !cur.preempted) {
           // 기존 받던 책은 조각이 남아 있으므로 뒤로 미루고, 새로 누른 책을 먼저 받은 뒤 기존 책도 이어 받는다.
           cur.queue.addFirst(cur.current);
           cur.queue.addFirst(target);
@@ -484,6 +498,7 @@ public final class DownloadService extends Service {
         itemCancel = prev.itemCancel;
         active = null;
       }
+      LOCK.notifyAll();
       stillWorking = isAnyWorkRunningLocked();
     }
     if (itemCancel != null) {
@@ -501,6 +516,8 @@ public final class DownloadService extends Service {
   }
 
   private static void runSession(Context appCtx, Session session) {
+    List<String> failedItems = new ArrayList<>();
+    Exception firstItemError = null;
     try {
       while (true) {
         Target t;
@@ -531,6 +548,7 @@ public final class DownloadService extends Service {
             session.completedCount++;
             session.current = null;
             session.itemCancel = null;
+            if (isOpeningTarget) session.openBookId = 0L;
           }
           notifyBookSaved(session, t, isOpeningTarget);
           continue;
@@ -612,6 +630,27 @@ public final class DownloadService extends Service {
           }
           if (wasPreempted) continue; // 우선 열기 책이 앞으로 끼어들어 현재 책은 대기열에 보존됨
           throw interrupted;
+        } catch (Exception itemErr) {
+          boolean hasMore;
+          synchronized (LOCK) {
+            session.current = null;
+            session.itemCancel = null;
+            if (session.openBookId > 0 && t.bookId == session.openBookId) session.openBookId = 0L;
+            hasMore = !session.stopAll && active == session && !session.queue.isEmpty();
+          }
+          if (hasMore) {
+            if (firstItemError == null) firstItemError = itemErr;
+            String label = t.title.isEmpty() ? "항목" : t.title;
+            failedItems.add(label + ": " + Library.reason(itemErr));
+            continue;
+          }
+          if (session.completedCount > 0) {
+            if (firstItemError == null) firstItemError = itemErr;
+            String label = t.title.isEmpty() ? "항목" : t.title;
+            failedItems.add(label + ": " + Library.reason(itemErr));
+            break;
+          }
+          throw itemErr;
         }
 
         boolean openNow;
@@ -634,6 +673,7 @@ public final class DownloadService extends Service {
         wasActive = (active == session && !session.stopAll);
         session.running = false;
         if (active == session) active = null;
+        LOCK.notifyAll();
         completed = session.completedCount;
         openId = session.openBookId;
         batch = session.batchMode;
@@ -648,8 +688,22 @@ public final class DownloadService extends Service {
       }
 
       Listener l = listener;
+      if (!failedItems.isEmpty() && completed == 0 && firstItemError != null) {
+        if (l != null) l.onDownloadFailed(session.id, firstItemError, batch);
+        else postFailureNotification(appCtx, session, Library.reason(firstItemError));
+        return;
+      }
       if (l != null) {
         l.onDownloadFinished(session.id, openId, completed, batch);
+        if (!failedItems.isEmpty()) {
+          String summary =
+              completed
+                  + "권 저장 완료, "
+                  + failedItems.size()
+                  + "권 실패:\n"
+                  + android.text.TextUtils.join("\n", failedItems);
+          l.onDownloadFailed(session.id, new java.io.IOException(summary), true);
+        }
       } else {
         if (!batch && openId > 0) pendingOpenBookId = openId;
         postCompletionNotification(appCtx, session, completed);
@@ -665,6 +719,7 @@ public final class DownloadService extends Service {
         session.current = null;
         session.itemCancel = null;
         if (wasActive) active = null;
+        LOCK.notifyAll();
         stillWorking = isAnyWorkRunningLocked();
       }
       DownloadService svc = instance;
