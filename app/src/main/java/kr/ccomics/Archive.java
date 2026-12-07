@@ -17,6 +17,8 @@ import org.apache.commons.compress.archivers.zip.*;
 
 final class Archive implements Closeable {
   ZipFile zip;
+  /** ZipFile이 사용하는 실제 채널. getInputStream(getDataOffset)과 비-FileChannel 읽기가 같은 모니터로 동기화된다. */
+  SeekableByteChannel zipChannel;
   final Object zipLock = new Object();
   /** PC 원격 폴더 책이면 그 파일의 보관본(읽기 화면에서 미리 받기 시작용). */
   WebDav.Cache remote;
@@ -268,92 +270,37 @@ final class Archive implements Closeable {
     public void close() {}
   }
 
-  private static final java.nio.charset.Charset[] ZIP_CHARSETS = initZipCharsets();
-
-  private static java.nio.charset.Charset[] initZipCharsets() {
-    List<java.nio.charset.Charset> list = new ArrayList<>(3);
-    list.add(java.nio.charset.StandardCharsets.UTF_8);
-    for (String name : new String[] {"MS949", "MS932"}) {
-      try {
-        list.add(java.nio.charset.Charset.forName(name));
-      } catch (Exception ignored) {
-      }
-    }
-    return list.toArray(new java.nio.charset.Charset[0]);
-  }
-
-  /** 인코딩 재시도 중 commons-compress가 실패 시 원본 채널을 닫아버리지 않도록 보호하는 래퍼. */
-  private static final class GuardedChannel implements SeekableByteChannel {
-    final SeekableByteChannel delegate;
-    volatile boolean allowClose;
-
-    GuardedChannel(SeekableByteChannel delegate) {
-      this.delegate = delegate;
-    }
-
-    public int read(ByteBuffer dst) throws IOException {
-      return delegate.read(dst);
-    }
-
-    public int write(ByteBuffer src) throws IOException {
-      return delegate.write(src);
-    }
-
-    public long position() throws IOException {
-      return delegate.position();
-    }
-
-    public SeekableByteChannel position(long p) throws IOException {
-      delegate.position(p);
-      return this;
-    }
-
-    public long size() throws IOException {
-      return delegate.size();
-    }
-
-    public SeekableByteChannel truncate(long s) throws IOException {
-      delegate.truncate(s);
-      return this;
-    }
-
-    public boolean isOpen() {
-      return delegate.isOpen();
-    }
-
-    public void close() throws IOException {
-      if (allowClose) delegate.close();
+  private static java.nio.charset.Charset charsetOrNull(String name) {
+    try {
+      return java.nio.charset.Charset.forName(name);
+    } catch (Exception ignored) {
+      return null;
     }
   }
 
-  private static boolean isCharsetFailure(Throwable t) {
-    while (t != null) {
-      if (t instanceof java.nio.charset.CharacterCodingException) return true;
-      t = t.getCause();
-    }
-    return false;
-  }
+  private static final java.nio.charset.Charset MS949_CHARSET = charsetOrNull("MS949");
+  private static final java.nio.charset.Charset MS932_CHARSET = charsetOrNull("MS932");
 
-  /** 바이트 배열이 엄격한 UTF-8 규칙을 따르는지 검사한다(ASCII 포함). */
-  private static boolean isValidUtf8(byte[] raw) {
-    if (raw == null || raw.length == 0) return true;
-    int i = 0, n = raw.length;
-    while (i < n) {
+  /** 바이트 배열 구간이 엄격한 UTF-8 규칙을 따르는지 검사한다(ASCII 포함). */
+  private static boolean isValidUtf8(byte[] raw, int off, int len) {
+    if (raw == null || len <= 0) return true;
+    int i = off, end = off + len;
+    while (i < end) {
       int b0 = raw[i] & 0xff;
       if (b0 < 0x80) {
         i++;
       } else if (b0 >= 0xc2 && b0 <= 0xdf) {
-        if (i + 1 >= n || (raw[i + 1] & 0xc0) != 0x80) return false;
+        if (i + 1 >= end || (raw[i + 1] & 0xc0) != 0x80) return false;
         i += 2;
       } else if (b0 >= 0xe0 && b0 <= 0xef) {
-        if (i + 2 >= n) return false;
+        if (i + 2 >= end) return false;
         int b1 = raw[i + 1] & 0xff, b2 = raw[i + 2] & 0xff;
         if ((b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80) return false;
         if (b0 == 0xe0 && b1 < 0xa0) return false;
         if (b0 == 0xed && b1 >= 0xa0) return false;
         i += 3;
       } else if (b0 >= 0xf0 && b0 <= 0xf4) {
-        if (i + 3 >= n) return false;
+        if (i + 3 >= end) return false;
         int b1 = raw[i + 1] & 0xff, b2 = raw[i + 2] & 0xff, b3 = raw[i + 3] & 0xff;
         if ((b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80) return false;
         if (b0 == 0xf0 && b1 < 0x90) return false;
@@ -366,68 +313,75 @@ final class Archive implements Closeable {
     return true;
   }
 
-  private static boolean hasInvalidUtf8RawName(ZipFile zf) {
-    Enumeration<ZipArchiveEntry> entries = zf.getEntries();
-    while (entries.hasMoreElements()) {
-      ZipArchiveEntry e = entries.nextElement();
-      if (!e.getGeneralPurposeBit().usesUTF8ForNames() && !isValidUtf8(e.getRawName())) {
-        return true;
-      }
+  private static boolean canDecodeStrictly(java.nio.charset.Charset cs, byte[] raw, int off, int len) {
+    if (cs == null) return false;
+    try {
+      cs.newDecoder()
+          .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+          .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+          .decode(ByteBuffer.wrap(raw, off, len));
+      return true;
+    } catch (java.nio.charset.CharacterCodingException e) {
+      return false;
     }
-    return false;
   }
 
-  private static ZipFile openZipWithCharsets(
-      GuardedChannel guarded, boolean ignoreLocalHeader) throws IOException {
-    IOException firstError = null;
-    boolean utf8HadInvalidRaw = false;
-    for (int i = 0; i < ZIP_CHARSETS.length; i++) {
-      java.nio.charset.Charset cs = ZIP_CHARSETS[i];
-      try {
-        guarded.position(0);
-        ZipFile zf =
-            ZipFile.builder()
-                .setSeekableByteChannel(guarded)
-                .setCharset(cs)
-                .setIgnoreLocalFileHeader(ignoreLocalHeader)
-                .get();
-        if (java.nio.charset.StandardCharsets.UTF_8.equals(cs) && hasInvalidUtf8RawName(zf)) {
-          // commons-compress UTF-8은 깨진 바이트를 '?'로 치환하므로 원본 바이트로 검증해 MS949·MS932를 시도한다.
-          utf8HadInvalidRaw = true;
-          zf.close();
-          continue;
+  /**
+   * 중앙 디렉터리 바이트를 1회 훑어 최적 파일명 문자셋을 즉시 판별한다.
+   * FileChannel을 래퍼로 감싸지 않고 원본 그대로 ZipFile에 넘길 수 있어
+   * BoundedFileChannelInputStream(스레드 안전 pread) 경로를 100% 유지한다.
+   */
+  private static java.nio.charset.Charset detectZipCharset(
+      SeekableByteChannel channel, long cdOffset, long cdBytes) {
+    if (cdOffset < 0 || cdBytes <= 0 || cdBytes > (16L << 20))
+      return java.nio.charset.StandardCharsets.UTF_8;
+    try {
+      ByteBuffer cd = readRange(channel, cdOffset, (int) cdBytes);
+      byte[] arr = cd.array();
+      int pos = 0, limit = cd.limit();
+      boolean hasNonAscii = false;
+      boolean allUtf8 = true;
+      boolean allMs949 = MS949_CHARSET != null;
+      boolean allMs932 = MS932_CHARSET != null;
+      while (pos + 46 <= limit) {
+        if (cd.getInt(pos) != 0x02014b50) break;
+        int flags = cd.getShort(pos + 8) & 0xffff;
+        int nameLen = cd.getShort(pos + 28) & 0xffff;
+        int extraLen = cd.getShort(pos + 30) & 0xffff;
+        int commentLen = cd.getShort(pos + 32) & 0xffff;
+        int namePos = pos + 46;
+        if (namePos + nameLen > limit) break;
+        if ((flags & 0x0800) == 0 && nameLen > 0) {
+          boolean nonAscii = false;
+          for (int k = 0; k < nameLen; k++) {
+            if (arr[namePos + k] < 0) {
+              nonAscii = true;
+              break;
+            }
+          }
+          if (nonAscii) {
+            hasNonAscii = true;
+            if (allUtf8 && !isValidUtf8(arr, namePos, nameLen)) allUtf8 = false;
+            if (allMs949 && !canDecodeStrictly(MS949_CHARSET, arr, namePos, nameLen))
+              allMs949 = false;
+            if (allMs932 && !canDecodeStrictly(MS932_CHARSET, arr, namePos, nameLen))
+              allMs932 = false;
+          }
         }
-        guarded.allowClose = true;
-        return zf;
-      } catch (IOException ex) {
-        if (firstError == null) firstError = ex;
-        if (!isCharsetFailure(ex)) throw ex;
+        pos = namePos + nameLen + extraLen + commentLen;
       }
+      channel.position(0);
+      if (!hasNonAscii || allUtf8) return java.nio.charset.StandardCharsets.UTF_8;
+      if (allMs949) return MS949_CHARSET;
+      if (allMs932) return MS932_CHARSET;
+      return java.nio.charset.StandardCharsets.UTF_8;
+    } catch (Exception ignored) {
+      try {
+        channel.position(0);
+      } catch (IOException ignored2) {
+      }
+      return java.nio.charset.StandardCharsets.UTF_8;
     }
-    if (utf8HadInvalidRaw) {
-      // 한 ZIP 안에 MS949와 UTF-8이 뒤섞여 모든 단일 문자셋이 실패한 경우 UTF-8 치환 모드로 안전하게 연다.
-      guarded.position(0);
-      ZipFile zf =
-          ZipFile.builder()
-              .setSeekableByteChannel(guarded)
-              .setCharset(java.nio.charset.StandardCharsets.UTF_8)
-              .setIgnoreLocalFileHeader(ignoreLocalHeader)
-              .get();
-      guarded.allowClose = true;
-      return zf;
-    }
-    if (firstError != null && isCharsetFailure(firstError)) {
-      guarded.position(0);
-      ZipFile zf =
-          ZipFile.builder()
-              .setSeekableByteChannel(guarded)
-              .setCharset(java.nio.charset.StandardCharsets.ISO_8859_1)
-              .setIgnoreLocalFileHeader(ignoreLocalHeader)
-              .get();
-      guarded.allowClose = true;
-      return zf;
-    }
-    throw firstError != null ? firstError : new IOException("ZIP 파일을 열 수 없습니다.");
   }
 
   static ZipFile zipFile(SeekableByteChannel channel) throws IOException {
@@ -435,18 +389,14 @@ final class Archive implements Closeable {
   }
 
   static ZipFile zipFile(SeekableByteChannel channel, boolean allowFallback) throws IOException {
-    validateDirectory(channel);
-    GuardedChannel guarded = new GuardedChannel(channel);
-    try {
-      return openZipWithCharsets(guarded, true);
-    } catch (IOException first) {
-      if (!allowFallback || !(channel instanceof FileChannel)) throw first;
-      try {
-        return openZipWithCharsets(guarded, false);
-      } catch (IOException second) {
-        throw first;
-      }
-    }
+    long[] cdInfo = validateDirectoryInfo(channel);
+    java.nio.charset.Charset cs = detectZipCharset(channel, cdInfo[0], cdInfo[1]);
+    channel.position(0);
+    return ZipFile.builder()
+        .setSeekableByteChannel(channel)
+        .setCharset(cs)
+        .setIgnoreLocalFileHeader(true)
+        .get();
   }
 
   /** 내려받은 ZIP 파일이 실제로 열리는 정상 아카이브인지 끝 목차·항목까지 빠르게 검증한다. */
@@ -684,6 +634,7 @@ final class Archive implements Closeable {
         container = zipFile(channel, isLocalChannel);
         channel = inner(ctx, container, channel, entry, spooled);
       }
+      zipChannel = channel;
       zip = zipFile(channel, isLocalChannel || spooled[0] != null);
       List<ZipArchiveEntry> volumes = new ArrayList<>();
       ZipArchiveEntry comicInfoEntry = null;
@@ -764,6 +715,10 @@ final class Archive implements Closeable {
   }
 
   static void validateDirectory(SeekableByteChannel channel) throws IOException {
+    validateDirectoryInfo(channel);
+  }
+
+  static long[] validateDirectoryInfo(SeekableByteChannel channel) throws IOException {
     long length = channel.size();
     int tailSize = (int) Math.min(length, 65557);
     ByteBuffer tail = readRange(channel, length - tailSize, tailSize);
@@ -774,7 +729,9 @@ final class Archive implements Closeable {
     if (end < 0) throw new IOException("ZIP 끝 정보를 찾을 수 없습니다. 파일이 손상되었는지 확인하세요.");
     if (tail.getShort(end + 4) != 0 || tail.getShort(end + 6) != 0)
       throw new IOException("분할 압축 ZIP은 지원하지 않습니다.");
-    long entries = tail.getShort(end + 10) & 65535, bytes = tail.getInt(end + 12) & 0xffffffffL;
+    long entries = tail.getShort(end + 10) & 65535;
+    long bytes = tail.getInt(end + 12) & 0xffffffffL;
+    long cdOffset = tail.getInt(end + 16) & 0xffffffffL;
     long endOffset = length - tailSize + end;
     if (endOffset >= 20) {
       ByteBuffer loc = readRange(channel, endOffset - 20, 20);
@@ -783,11 +740,13 @@ final class Archive implements Closeable {
         if (header.getInt(0) != 0x06064b50) throw new IOException("ZIP64 헤더 오류");
         entries = header.getLong(32);
         bytes = header.getLong(40);
+        cdOffset = header.getLong(48);
       }
     }
     if (entries < 0 || entries > 100000 || bytes < 0 || bytes > (48L << 20) || bytes > length)
       throw new IOException("ZIP 디렉터리 크기나 항목 수가 허용 범위를 벗어났습니다.");
     channel.position(0);
+    return new long[] {cdOffset, bytes};
   }
 
   String name(int i) {
@@ -958,7 +917,8 @@ final class Archive implements Closeable {
 
   InputStream limited(ZipArchiveEntry e) throws IOException {
     InputStream raw;
-    synchronized (zipLock) {
+    Object lock = zipChannel != null ? zipChannel : zipLock;
+    synchronized (lock) {
       raw = zip.getInputStream(e);
     }
     return new FilterInputStream(raw) {

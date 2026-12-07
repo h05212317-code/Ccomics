@@ -2044,8 +2044,9 @@ public final class Main extends Activity {
     if (!arrangeMode && filter == 0 && query.isEmpty() && showFloatingResume() && !resumeDismissed) {
       for (int i = 0; i < books.size(); i++) {
         Library.Book b = books.get(i);
+        boolean inProgress = !b.done || (b.pages > 1 && b.page < b.pages - 1);
         if (b.opened > 0
-            && !b.done
+            && inProgress
             && (recent == null || b.opened > recent.opened)
             && (shelf.isEmpty() || shelf.equals(b.shelf))) recent = b;
       }
@@ -4663,7 +4664,15 @@ public final class Main extends Activity {
             }
             int pageCount = a.pages.size();
             long openedAt = System.currentTimeMillis();
-            db.exec("UPDATE books SET pages=?,opened=? WHERE id=?", pageCount, openedAt, b.id);
+            boolean nextDone = b.done;
+            if (pageCount > b.pages && b.page < pageCount - 1) nextDone = false;
+            db.exec(
+                "UPDATE books SET pages=?,opened=?,done=? WHERE id=?",
+                pageCount,
+                openedAt,
+                nextDone ? 1 : 0,
+                b.id);
+            final boolean finalDone = nextDone;
             runOnUiThread(
                 () -> {
                   openingReady = false;
@@ -4681,7 +4690,11 @@ public final class Main extends Activity {
                       bgDownloading
                           ? DownloadService.currentBanner()
                           : (DownloadService.isScanning() ? DownloadService.currentScanBanner() : "");
-                  if (reader != null) reader.close();
+                  if (reader != null) {
+                    reader.saveSync();
+                    syncBookInMemory(reader.book);
+                    reader.close();
+                  }
                   grid = null;
                   gridCovers = null;
                   gridAdapter = null;
@@ -4694,6 +4707,8 @@ public final class Main extends Activity {
                   frame.removeAllViews();
                   b.pages = pageCount;
                   b.opened = openedAt;
+                  b.done = finalDone;
+                  syncBookInMemory(b);
                   reader = new Reader(this, a, b);
                   frame.addView(reader, -1, -1);
                   volumeHint = null;
@@ -5664,6 +5679,32 @@ public final class Main extends Activity {
     toast("첫 권입니다.");
   }
 
+  /** 다운로드 후 db.get() 등으로 새로 읽은 Book 인스턴스의 진행 상태도 메모리 서재(books·groups)에 즉시 반영한다. */
+  void syncBookInMemory(Library.Book updated) {
+    if (updated == null) return;
+    for (int i = 0; i < books.size(); i++) {
+      Library.Book item = books.get(i);
+      if (item.id == updated.id) {
+        item.page = updated.page;
+        item.pages = updated.pages;
+        item.opened = updated.opened;
+        item.done = updated.done;
+      }
+    }
+    List<Library.Book> grpList = groups.get(updated.grp);
+    if (grpList != null) {
+      for (int i = 0; i < grpList.size(); i++) {
+        Library.Book item = grpList.get(i);
+        if (item.id == updated.id) {
+          item.page = updated.page;
+          item.pages = updated.pages;
+          item.opened = updated.opened;
+          item.done = updated.done;
+        }
+      }
+    }
+  }
+
   void leaveReader() {
     closeSettings();
     closeTouchZoneEditor();
@@ -5681,7 +5722,10 @@ public final class Main extends Activity {
         bgDownloading
             ? DownloadService.currentBanner()
             : (DownloadService.isScanning() ? DownloadService.currentScanBanner() : "");
-    String closedGrp = reader.book.grp;
+    reader.saveSync();
+    Library.Book closedBook = reader.book;
+    String closedGrp = closedBook.grp;
+    syncBookInMemory(closedBook);
     reader.close();
     reader = null;
     clearReaderMenuRefs();
@@ -5735,7 +5779,11 @@ public final class Main extends Activity {
   }
 
   protected void onPause() {
-    if (reader != null) reader.storeScroll();
+    if (reader != null) {
+      reader.storeScroll();
+      reader.saveSync();
+      syncBookInMemory(reader.book);
+    }
     // 백그라운드로 이동해도 DownloadService(다운로드·책 표지 색인)는 계속 실행되도록 리스너만 분리한다.
     DownloadService.setListener(null);
     DownloadService.setScanListener(null);
@@ -5785,7 +5833,10 @@ public final class Main extends Activity {
 
   protected void onDestroy() {
     if (dragController != null) dragController.cancel();
-    if (reader != null) reader.close();
+    if (reader != null) {
+      reader.saveSync();
+      reader.close();
+    }
     // 포그라운드 서비스로 실행 중인 백그라운드 다운로드·책 색인은 Activity가 내려가도 유지한다.
     DownloadService.setListener(null);
     DownloadService.setScanListener(null);

@@ -51,7 +51,7 @@ public class ArchiveTest {
       assertNotNull(zf.getEntry("나루토 1권-002.png"));
     }
 
-    // 3) 같은 ZIP 안에 MS949 항목과 UTF-8(플래그 없음) 항목이 뒤섞인 경우에도 ISO-8859-1 폴백으로 열려야 한다.
+    // 3) 같은 ZIP 안에 MS949 항목과 UTF-8(플래그 없음) 항목이 뒤섞인 경우에도 폴백으로 열려야 한다.
     byte[] mixed = buildMixedEncodingZip();
     try (SeekableInMemoryByteChannel ch = new SeekableInMemoryByteChannel(mixed);
         ZipFile zf = Archive.zipFile(ch)) {
@@ -61,6 +61,75 @@ public class ArchiveTest {
         if (Order.image(all.nextElement().getName())) imgCount++;
       }
       assertEquals(2, imgCount);
+    }
+  }
+
+  @Test
+  public void concurrentFileChannelReadsNeverCorruptStreamPositions() throws Exception {
+    File tmp = File.createTempFile("concurrent-zip-", ".zip");
+    try {
+      int pageCount = 40;
+      byte[][] expected = new byte[pageCount][];
+      Random rnd = new Random(116);
+      try (ZipArchiveOutputStream zos = new ZipArchiveOutputStream(new FileOutputStream(tmp))) {
+        zos.setEncoding("UTF-8");
+        zos.setUseLanguageEncodingFlag(false);
+        for (int i = 0; i < pageCount; i++) {
+          byte[] data = new byte[32768 + i * 513];
+          rnd.nextBytes(data);
+          data[0] = (byte) i;
+          data[data.length - 1] = (byte) (255 - i);
+          expected[i] = data;
+          ZipArchiveEntry e = new ZipArchiveEntry(String.format("원피스 116권-%03d.png", i));
+          zos.putArchiveEntry(e);
+          zos.write(data);
+          zos.closeArchiveEntry();
+        }
+      }
+      try (FileInputStream fis = new FileInputStream(tmp);
+          java.nio.channels.FileChannel fc = fis.getChannel();
+          ZipFile zf = Archive.zipFile(fc, true)) {
+        List<ZipArchiveEntry> entries = new ArrayList<>();
+        for (int i = 0; i < pageCount; i++) {
+          ZipArchiveEntry e = zf.getEntry(String.format("원피스 116권-%03d.png", i));
+          assertNotNull(e);
+          entries.add(e);
+        }
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+        java.util.concurrent.atomic.AtomicReference<Throwable> failure =
+            new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(pageCount * 2);
+        for (int round = 0; round < 2; round++) {
+          for (int i = 0; i < pageCount; i++) {
+            final int idx = i;
+            pool.execute(
+                () -> {
+                  try {
+                    InputStream raw;
+                    synchronized (fc) {
+                      raw = zf.getInputStream(entries.get(idx));
+                    }
+                    try (InputStream in = raw) {
+                      ByteArrayOutputStream bos = new ByteArrayOutputStream(expected[idx].length);
+                      byte[] buf = new byte[4096];
+                      int n;
+                      while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+                      assertArrayEquals("page " + idx, expected[idx], bos.toByteArray());
+                    }
+                  } catch (Throwable t) {
+                    failure.compareAndSet(null, t);
+                  } finally {
+                    done.countDown();
+                  }
+                });
+          }
+        }
+        assertTrue(done.await(15, java.util.concurrent.TimeUnit.SECONDS));
+        pool.shutdownNow();
+        if (failure.get() != null) throw new AssertionError("Concurrent read failed", failure.get());
+      }
+    } finally {
+      tmp.delete();
     }
   }
 

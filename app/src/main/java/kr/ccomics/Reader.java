@@ -401,7 +401,8 @@ final class Reader extends View {
     book.page = page;
     book.opened = System.currentTimeMillis();
     int[] s = spread(page);
-    book.done |= s[s.length - 1] == count() - 1 && count() > 0;
+    if (count() > 0 && s[s.length - 1] == count() - 1) book.done = true;
+    else if (count() > 1 && page < count() - 1) book.done = false;
     final int savedPage = page;
     final long savedOpened = book.opened;
     final int savedDone = book.done ? 1 : 0;
@@ -415,6 +416,24 @@ final class Reader extends View {
                 savedDone,
                 savedId));
     host.readerStatus();
+  }
+
+  /** 앱 일시정지·종료·리더 닫기 시 최신 읽은 위치와 시각(외부 책 포함)을 SQLite에 즉시 동기 기록한다. */
+  void saveSync() {
+    book.page = page;
+    book.opened = Math.max(book.opened, System.currentTimeMillis());
+    int[] s = spread(page);
+    if (count() > 0 && s[s.length - 1] == count() - 1) book.done = true;
+    else if (count() > 1 && page < count() - 1) book.done = false;
+    try {
+      host.db.exec(
+          "UPDATE books SET page=?,opened=?,done=? WHERE id=?",
+          book.page,
+          book.opened,
+          book.done ? 1 : 0,
+          book.id);
+    } catch (Exception ignored) {
+    }
   }
 
   protected void onSizeChanged(int w, int h, int oldW, int oldH) {

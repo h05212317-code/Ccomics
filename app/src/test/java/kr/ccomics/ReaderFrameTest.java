@@ -211,6 +211,45 @@ public class ReaderFrameTest {
   }
 
   @Test
+  @Config(qualifiers = "w320dp-h640dp")
+  public void floatingResumeRecognizesExternalBookAfterDetachedOpenAndRestart() {
+    host.frame = new android.widget.FrameLayout(host);
+    host.setContentView(host.frame);
+    host.prefs.edit().clear().apply();
+    host.db.exec("INSERT OR IGNORE INTO sources(id,url,user,secret) VALUES(2,'https://dav.pikpak.ai/Comics/','u','')");
+    host.db.exec(
+        "UPDATE books SET title='내부작 1권',series='내부작',grp='series:내부작',opened=1000,page=5,pages=20,done=0 WHERE id=1");
+    host.db.exec(
+        "INSERT INTO books(id,source,url,title,series,grp,size,changed,seen,opened,page,pages,done) "
+            + "VALUES(20,2,'https://dav.pikpak.ai/Comics/op116.zip','원피스 116권','원피스','series:원피스',450000000,1,1,0,0,331,0)");
+    host.books = host.db.books();
+    host.groups.clear();
+    for (Library.Book b : host.books)
+      host.groups.computeIfAbsent(b.grp, k -> new java.util.ArrayList<>()).add(b);
+
+    // 다운로드 후 db.get(20)으로 새로 읽은 외부 책 인스턴스를 읽고 닫았을 때 syncBookInMemory가 메모리 서재에도 반영해야 한다.
+    Library.Book detachedExt = host.db.get(20L);
+    assertNotNull(detachedExt);
+    detachedExt.page = 42;
+    detachedExt.opened = 5000L;
+    detachedExt.done = false;
+    host.db.exec("UPDATE books SET page=?,opened=?,done=0 WHERE id=20", 42, 5000L);
+    host.syncBookInMemory(detachedExt);
+
+    host.selected = "";
+    host.shelf = "";
+    host.renderLibrary();
+    assertTrue(host.floatingResumeVisible);
+    android.view.ViewGroup body =
+        (android.view.ViewGroup) host.root.getChildAt(host.root.getChildCount() - 1);
+    android.view.ViewGroup floating = (android.view.ViewGroup) body.getChildAt(1);
+    android.view.ViewGroup tx = (android.view.ViewGroup) floating.getChildAt(1);
+    String titleText = ((android.widget.TextView) tx.getChildAt(1)).getText().toString();
+    assertTrue("floating resume should show external One Piece 116, got: " + titleText, titleText.contains("원피스"));
+    assertTrue("floating resume should show 116권, got: " + titleText, titleText.contains("116"));
+  }
+
+  @Test
   public void seriesDirectionAndFirstPageOverridesFollowAllVolumes() {
     assertFalse(reader.solo);
     reader.saveDirection(false, false);

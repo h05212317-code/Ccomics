@@ -352,4 +352,85 @@ public class WebDavTest {
       s.shutdown();
     }
   }
+
+  @Test
+  public void scanAutoDeletesReplacedOrRemovedRemoteCacheFiles() throws Exception {
+    android.graphics.Bitmap bmp =
+        android.graphics.Bitmap.createBitmap(16, 24, android.graphics.Bitmap.Config.ARGB_8888);
+    ByteArrayOutputStream png = new ByteArrayOutputStream();
+    bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, png);
+    bmp.recycle();
+    ByteArrayOutputStream sink1 = new ByteArrayOutputStream();
+    try (ZipArchiveOutputStream zos = new ZipArchiveOutputStream(sink1)) {
+      BundleTest.put(zos, "001.png", png.toByteArray(), true);
+    }
+    byte[] zipSmall = sink1.toByteArray();
+    ByteArrayOutputStream sink2 = new ByteArrayOutputStream();
+    try (ZipArchiveOutputStream zos = new ZipArchiveOutputStream(sink2)) {
+      BundleTest.put(zos, "001.png", png.toByteArray(), true);
+      BundleTest.put(zos, "002.png", png.toByteArray(), true);
+    }
+    byte[] zipBigger = sink2.toByteArray();
+
+    String auth = WebDav.auth("pik", "pw");
+    java.util.concurrent.atomic.AtomicInteger phase = new java.util.concurrent.atomic.AtomicInteger(1);
+    MockWebServer s = new MockWebServer();
+    s.setDispatcher(
+        new Dispatcher() {
+          public MockResponse dispatch(RecordedRequest r) {
+            if (!auth.equals(r.getHeader("Authorization")))
+              return new MockResponse().setResponseCode(401);
+            int p = phase.get();
+            byte[] cur = p == 1 ? zipSmall : zipBigger;
+            if ("PROPFIND".equals(r.getMethod())) {
+              String fileName = p <= 2 ? "op116.zip" : "op116_new.zip";
+              String xml =
+                  "<D:response><D:href>/root/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>"
+                      + "<D:response><D:href>/root/" + fileName + "</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>"
+                      + cur.length + "</D:getcontentlength></D:prop></D:propstat></D:response>";
+              return new MockResponse()
+                  .setResponseCode(207)
+                  .setBody("<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\">" + xml + "</D:multistatus>");
+            }
+            Matcher m = Pattern.compile("bytes=([0-9]+)-([0-9]+)").matcher(r.getHeader("Range"));
+            m.matches();
+            long start = Long.parseLong(m.group(1));
+            long end = Math.min(cur.length - 1, Long.parseLong(m.group(2)));
+            return new MockResponse()
+                .setResponseCode(206)
+                .setHeader("Content-Range", "bytes " + start + "-" + end + "/" + cur.length)
+                .setBody(new Buffer().write(Arrays.copyOfRange(cur, (int) start, (int) end + 1)));
+          }
+        });
+    s.start();
+    Context ctx = RuntimeEnvironment.getApplication();
+    RemoteBooks.clear(ctx);
+    WebDav.Cache.clear(ctx);
+    try (Library lib = new Library(ctx)) {
+      String root = s.url("/root/").toString();
+      String urlOld = s.url("/root/op116.zip").toString();
+      lib.exec("INSERT INTO sources(id,url,user,secret) VALUES(1,?,'pik','')", root);
+      lib.httpAuths.put(1L, auth);
+
+      // 1단계: 기존 400MB(소형) 스캔 후 원격 보관함에 저장(파란 구름)
+      lib.scan(1L, () -> {});
+      assertTrue(RemoteBooks.file(ctx, urlOld).createNewFile());
+      assertTrue(RemoteBooks.has(ctx, urlOld));
+
+      // 2단계: 같은 이름으로 크기 증가(450MB) 교체 후 새로고침 -> 기존 보관함 파일 자동 삭제
+      phase.set(2);
+      lib.scan(1L, () -> {});
+      assertFalse("same-name replaced remote cache must be deleted", RemoteBooks.has(ctx, urlOld));
+
+      // 3단계: 다시 보관함에 저장한 뒤 다른 파일명(op116_new.zip)으로 대체 후 새로고침 -> 사라진 기존 보관함 파일 자동 삭제
+      assertTrue(RemoteBooks.file(ctx, urlOld).createNewFile());
+      assertTrue(RemoteBooks.has(ctx, urlOld));
+      phase.set(3);
+      lib.scan(1L, () -> {});
+      assertFalse("removed/renamed remote cache must be deleted", RemoteBooks.has(ctx, urlOld));
+    } finally {
+      RemoteBooks.clear(ctx);
+      s.shutdown();
+    }
+  }
 }

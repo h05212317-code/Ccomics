@@ -691,8 +691,28 @@ final class Library extends SQLiteOpenHelper {
       }
     }
     reconcileMoved(source, pending);
+    if (isWebDav) purgeMissingRemoteCaches(source);
     rules.edit().putInt(rulesKey, RULES).apply();
     notice.changed();
+  }
+
+  /**
+   * 성공적으로 새로고침된 원격 소스에서 사라졌거나 다른 파일로 대체(missing=1)된 항목의
+   * 오래된 원격 보관함 파일(.zip/.part/.pieces)과 임시 캐시를 자동 삭제한다.
+   */
+  private void purgeMissingRemoteCaches(long source) {
+    Set<String> activeNames = new HashSet<>();
+    for (String u : strings("SELECT url FROM books WHERE source=? AND missing=0", "" + source)) {
+      if (WebDav.isUrl(u)) activeNames.add(RemoteBooks.fileName(u));
+    }
+    for (String u : strings("SELECT url FROM books WHERE source=? AND missing=1", "" + source)) {
+      if (!WebDav.isUrl(u)) continue;
+      String fn = RemoteBooks.fileName(u);
+      if (!activeNames.contains(fn)) {
+        RemoteBooks.delete(ctx, fn);
+        WebDav.Cache.invalidate(ctx, u);
+      }
+    }
   }
 
   /** 인식 규칙이 바뀐 뒤 한 번, 이미 열리던 책 중 권 ZIP 묶음인 것을 찾아 권별로 나눈다. */
@@ -949,6 +969,10 @@ final class Library extends SQLiteOpenHelper {
             || b.rep
             || !b.cover.isEmpty()
             || !b.shelf.isEmpty()) continue;
+        Book prev = get(old);
+        if (prev != null && WebDav.isUrl(prev.url) && WebDav.isUrl(b.url)) {
+          RemoteBooks.moveCache(ctx, prev.url, b.url);
+        }
         exec("DELETE FROM books WHERE id=?", fresh);
         exec(
             "UPDATE books SET url=?,title=?,size=?,changed=?,missing=0,seen=? WHERE id=?",
@@ -1087,8 +1111,8 @@ final class Library extends SQLiteOpenHelper {
             c.getLong(2) > 0 && changed > 0 && Math.abs(changed - c.getLong(2)) > 2000L;
         boolean contentChanged = c.getLong(1) != size || timeChanged;
         if (contentChanged && WebDav.isUrl(url)) {
-          // 원격 ZIP이 같은 이름으로 교체(페이지 추가 등)되었으면 예전 보관함·스트리밍·직링크 캐시를 모두 비운다.
-          if (RemoteBooks.hasAny(ctx, url)) RemoteBooks.delete(ctx, RemoteBooks.fileName(url));
+          // 원격 ZIP이 같은 이름으로 교체(페이지 추가 등)되었으면 예전 보관함·스트리밍·직링크 캐시를 무조건 비운다.
+          RemoteBooks.delete(ctx, RemoteBooks.fileName(url));
           WebDav.Cache.invalidate(ctx, url);
         }
         boolean hasCover =

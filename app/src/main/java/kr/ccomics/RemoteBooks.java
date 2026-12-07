@@ -344,6 +344,24 @@ final class RemoteBooks {
     return (int) Math.min(99, got * 100 / total);
   }
 
+  /** 원격 파일이 서버에서 폴더/이름만 이동(동일 지문)한 경우 기존 오프라인 보관본을 새 주소 이름으로 옮긴다. */
+  static boolean moveCache(Context ctx, String oldUrl, String newUrl) {
+    if (oldUrl == null || newUrl == null) return false;
+    String oldName = fileName(oldUrl), newName = fileName(newUrl);
+    if (oldName.equals(newName)) return false;
+    Object lockA = LOCKS.computeIfAbsent(oldName.compareTo(newName) <= 0 ? oldName : newName, k -> new Object());
+    Object lockB = LOCKS.computeIfAbsent(oldName.compareTo(newName) <= 0 ? newName : oldName, k -> new Object());
+    synchronized (lockA) {
+      synchronized (lockB) {
+        File d = dir(ctx);
+        File src = new File(d, oldName);
+        File dst = new File(d, newName);
+        if (!src.isFile() || dst.isFile()) return false;
+        return src.renameTo(dst);
+      }
+    }
+  }
+
   static boolean delete(Context ctx, String fileName) {
     if (fileName == null || fileName.isEmpty()) return false;
     String base = baseName(fileName);
