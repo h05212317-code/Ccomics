@@ -1326,7 +1326,12 @@ final class Order {
     int dot = path.lastIndexOf('.');
     if (dot < 0 || len - dot > 5) return false;
     String ext = path.substring(dot + 1).toLowerCase(Locale.ROOT);
-    if (!ext.equals("jpg") && !ext.equals("jpeg") && !ext.equals("png") && !ext.equals("webp")) {
+    if (!ext.equals("jpg")
+        && !ext.equals("jpeg")
+        && !ext.equals("png")
+        && !ext.equals("webp")
+        && !ext.equals("gif")
+        && !ext.equals("bmp")) {
       return false;
     }
     int start = 0;
