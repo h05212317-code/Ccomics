@@ -21,18 +21,40 @@ final class WebDav {
 
   static final OkHttpClient CLIENT;
 
+  private static final java.util.concurrent.atomic.AtomicLong PIKPAK_COOLDOWN_UNTIL =
+      new java.util.concurrent.atomic.AtomicLong();
+
   static {
     Dispatcher d = new Dispatcher();
     d.setMaxRequests(64);
-    d.setMaxRequestsPerHost(12);
+    d.setMaxRequestsPerHost(24);
     CLIENT =
         new OkHttpClient.Builder()
             .dispatcher(d)
-            .connectionPool(new ConnectionPool(16, 5, TimeUnit.MINUTES))
+            .connectionPool(new ConnectionPool(24, 5, TimeUnit.MINUTES))
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build();
+  }
+
+  private static void waitPikPakCooldownIfNeeded(String url) throws InterruptedIOException {
+    if (!isPikPak(url)) return;
+    long until = PIKPAK_COOLDOWN_UNTIL.get();
+    long left = until - System.currentTimeMillis();
+    if (left <= 0L) return;
+    try {
+      Thread.sleep(Math.min(left, 6000L));
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new InterruptedIOException();
+    }
+  }
+
+  private static void notePikPakRateLimit(String url, long delayMs) {
+    if (!isPikPak(url) || delayMs <= 0L) return;
+    long until = System.currentTimeMillis() + Math.min(delayMs, 6000L);
+    PIKPAK_COOLDOWN_UNTIL.accumulateAndGet(until, Math::max);
   }
 
   /** WebDAV 302 리디렉션으로 얻은 CDN 직링크 캐시(같은 파일 재접속 시 게이트웨이 왕복 생략). */
@@ -360,10 +382,13 @@ final class WebDav {
   }
 
   static Response call(OkHttpClient client, Request req) throws IOException {
+    String url = req.url().toString();
+    waitPikPakCooldownIfNeeded(url);
     try {
-      return client.newCall(req).execute();
+      Response res = client.newCall(req).execute();
+      if (res.code() == 429) notePikPakRateLimit(url, retryDelayMs(res, 0));
+      return res;
     } catch (UnknownHostException | ConnectException | SocketTimeoutException e) {
-      String url = req.url().toString();
       if (isPikPak(url))
         throw new IOException("PikPak 서버에 연결할 수 없습니다. 인터넷 연결과 서버 주소를 확인하세요.");
       throw new IOException("PC에 연결할 수 없습니다. PC 전원과 Ccomics PC 서버 실행을 확인하세요.");
@@ -953,8 +978,8 @@ final class WebDav {
    * 디스크 .part/.map 생성, 전역 잠금, 종료 스레드 없이 끝 64KB(목차)와 정확한 표지 바이트 범위만 읽어 속도를 극대화한다.
    */
   static final class QuickChannel implements SeekableByteChannel {
-    // Archive.validateDirectoryInfo가 최대 65,557바이트를 읽으므로 128KB를 한 번에 받아 추가 21B 요청과 목차 재요청을 없앤다.
-    private static final int TAIL_SPAN = 128 << 10;
+    // Archive.validateDirectoryInfo가 최대 65,557바이트를 읽으므로 68KB를 한 번에 받아 21B 추가 요청과 과도한 전송을 모두 없앤다.
+    private static final int TAIL_SPAN = 68 << 10;
     private static final int READ_WINDOW = 64 << 10;
     private static final long MAX_MEM_BYTES = 24L << 20;
 

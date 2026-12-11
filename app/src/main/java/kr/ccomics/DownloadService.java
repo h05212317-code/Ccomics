@@ -87,16 +87,181 @@ public final class DownloadService extends Service {
     void onScanFinished(List<Long> finishedIds, List<String> problems);
   }
 
+  static final int STATE_QUEUED = 0;
+  static final int STATE_DOWNLOADING = 1;
+  static final int STATE_DONE = 2;
+  static final int STATE_FAILED = 3;
+  static final int STATE_CANCELLED = 4;
+
+  static final class ItemSnapshot {
+    final long bookId;
+    final String url;
+    final String outerUrl;
+    final String title;
+    final int state;
+    final int percent;
+    final long doneBytes;
+    final long totalBytes;
+    final String speedText;
+    final String errorText;
+
+    ItemSnapshot(
+        long bookId,
+        String url,
+        String outerUrl,
+        String title,
+        int state,
+        int percent,
+        long doneBytes,
+        long totalBytes,
+        String speedText,
+        String errorText) {
+      this.bookId = bookId;
+      this.url = url;
+      this.outerUrl = outerUrl;
+      this.title = title;
+      this.state = state;
+      this.percent = percent;
+      this.doneBytes = doneBytes;
+      this.totalBytes = totalBytes;
+      this.speedText = speedText == null ? "" : speedText;
+      this.errorText = errorText == null ? "" : errorText;
+    }
+  }
+
+  static final class QueueSnapshot {
+    final int sessionId;
+    final boolean running;
+    final int totalCount;
+    final int doneCount;
+    final int activeCount;
+    final int queuedCount;
+    final int failedCount;
+    final String totalSpeedText;
+    final List<ItemSnapshot> items;
+
+    QueueSnapshot(
+        int sessionId,
+        boolean running,
+        int totalCount,
+        int doneCount,
+        int activeCount,
+        int queuedCount,
+        int failedCount,
+        String totalSpeedText,
+        List<ItemSnapshot> items) {
+      this.sessionId = sessionId;
+      this.running = running;
+      this.totalCount = totalCount;
+      this.doneCount = doneCount;
+      this.activeCount = activeCount;
+      this.queuedCount = queuedCount;
+      this.failedCount = failedCount;
+      this.totalSpeedText = totalSpeedText == null ? "" : totalSpeedText;
+      this.items = items;
+    }
+  }
+
+  static final class SpeedMeter {
+    private final long[] times = new long[16];
+    private final long[] bytes = new long[16];
+    private int head, count;
+    private long startedAt, totalBytes;
+
+    synchronized void reset() {
+      head = 0;
+      count = 0;
+      startedAt = 0L;
+      totalBytes = 0L;
+    }
+
+    synchronized String record(long deltaBytes, long now) {
+      if (startedAt == 0L) {
+        startedAt = now;
+        times[0] = now;
+        bytes[0] = 0L;
+        head = 0;
+        count = 1;
+      }
+      if (deltaBytes > 0L) totalBytes += deltaBytes;
+      int lastIdx = (head + count - 1) % times.length;
+      if (now - times[lastIdx] >= 250L) {
+        if (count < times.length) {
+          int idx = (head + count) % times.length;
+          times[idx] = now;
+          bytes[idx] = totalBytes;
+          count++;
+        } else {
+          times[head] = now;
+          bytes[head] = totalBytes;
+          head = (head + 1) % times.length;
+        }
+      }
+      long refTime = startedAt;
+      long refBytes = 0L;
+      for (int i = 0; i < count; i++) {
+        int idx = (head + i) % times.length;
+        long age = now - times[idx];
+        if (age <= 2800L && age >= 350L) {
+          refTime = times[idx];
+          refBytes = bytes[idx];
+          break;
+        }
+      }
+      return formatSpeedPlain(totalBytes - refBytes, now - refTime);
+    }
+  }
+
+  static String formatSpeedPlain(long bytes, long elapsedMs) {
+    String raw = Main.formatSpeed(bytes, elapsedMs);
+    if (raw == null || raw.isEmpty()) return "";
+    return raw.replace("  ·  ", "").trim();
+  }
+
+  static final class ItemRecord {
+    final Target target;
+    final String outerUrl;
+    final SpeedMeter speed = new SpeedMeter();
+    volatile int state = STATE_QUEUED;
+    volatile int percent;
+    volatile long doneBytes;
+    volatile long totalBytes;
+    volatile String speedText = "";
+    volatile String errorText = "";
+
+    ItemRecord(Target target) {
+      this.target = target;
+      this.outerUrl = target.outerUrl();
+    }
+
+    ItemSnapshot toSnapshot() {
+      return new ItemSnapshot(
+          target.bookId,
+          target.url,
+          outerUrl,
+          target.title,
+          state,
+          percent,
+          doneBytes,
+          totalBytes,
+          state == STATE_DOWNLOADING ? speedText : "",
+          state == STATE_FAILED ? errorText : "");
+    }
+  }
+
   static final class ActiveSlot {
     final Target target;
+    final ItemRecord record;
     final RemoteBooks.Cancel cancel;
     volatile long doneBytes;
     volatile long totalBytes;
     volatile long lastReportedDone;
     volatile boolean preempted;
+    volatile boolean singleCancelled;
 
-    ActiveSlot(Target target, RemoteBooks.Cancel cancel) {
+    ActiveSlot(Target target, ItemRecord record, RemoteBooks.Cancel cancel) {
       this.target = target;
+      this.record = record;
       this.cancel = cancel;
     }
   }
@@ -105,14 +270,11 @@ public final class DownloadService extends Service {
     final int id;
     final ArrayDeque<Target> queue = new ArrayDeque<>();
     final List<ActiveSlot> activeSlots = new ArrayList<>();
+    final List<ItemRecord> history = new ArrayList<>();
+    final Map<String, ItemRecord> recordByOuter = new HashMap<>();
     final List<String> failedItems = new ArrayList<>();
-    final Object speedLock = new Object();
-    final long[] sampleTimes = new long[20];
-    final long[] sampleBytes = new long[20];
-    int sampleHead;
-    int sampleCount;
-    long sessionStartedAt;
-    long sessionBytesTotal;
+    final SpeedMeter totalSpeed = new SpeedMeter();
+    volatile String totalSpeedText = "";
     Exception firstItemError;
     int runningWorkers;
     volatile boolean running = true;
@@ -131,6 +293,25 @@ public final class DownloadService extends Service {
       this.id = id;
       this.batchMode = batchMode;
       this.openBookId = openBookId;
+    }
+
+    ItemRecord ensureRecordLocked(Target t, boolean prependIfNew) {
+      String outer = t.outerUrl();
+      ItemRecord rec = recordByOuter.get(outer);
+      if (rec != null) {
+        if (rec.state == STATE_CANCELLED || rec.state == STATE_FAILED) {
+          rec.state = STATE_QUEUED;
+          rec.errorText = "";
+          rec.speedText = "";
+          rec.speed.reset();
+        }
+        return rec;
+      }
+      rec = new ItemRecord(t);
+      if (prependIfNew) history.add(0, rec);
+      else history.add(rec);
+      recordByOuter.put(outer, rec);
+      return rec;
     }
 
     boolean containsOuterLocked(String outer) {
@@ -159,47 +340,34 @@ public final class DownloadService extends Service {
       return activeSlots.size() + queue.size();
     }
 
-    String recordAndFormatSpeed(long deltaBytes, long now) {
-      synchronized (speedLock) {
-        if (sessionStartedAt == 0L) {
-          sessionStartedAt = now;
-          sampleTimes[0] = now;
-          sampleBytes[0] = 0L;
-          sampleHead = 0;
-          sampleCount = 1;
-        }
-        if (deltaBytes > 0L) sessionBytesTotal += deltaBytes;
-        int lastIdx = (sampleHead + sampleCount - 1) % sampleTimes.length;
-        if (now - sampleTimes[lastIdx] >= 250L) {
-          if (sampleCount < sampleTimes.length) {
-            int idx = (sampleHead + sampleCount) % sampleTimes.length;
-            sampleTimes[idx] = now;
-            sampleBytes[idx] = sessionBytesTotal;
-            sampleCount++;
-          } else {
-            sampleTimes[sampleHead] = now;
-            sampleBytes[sampleHead] = sessionBytesTotal;
-            sampleHead = (sampleHead + 1) % sampleTimes.length;
-          }
-        }
-        long refTime = sessionStartedAt;
-        long refBytes = 0L;
-        for (int i = 0; i < sampleCount; i++) {
-          int idx = (sampleHead + i) % sampleTimes.length;
-          long age = now - sampleTimes[idx];
-          if (age <= 3000L && age >= 400L) {
-            refTime = sampleTimes[idx];
-            refBytes = sampleBytes[idx];
-            break;
-          }
-        }
-        return Main.formatSpeed(sessionBytesTotal - refBytes, now - refTime);
+    QueueSnapshot toSnapshotLocked() {
+      List<ItemSnapshot> items = new ArrayList<>(history.size());
+      int done = 0, act = 0, queued = 0, failed = 0, total = 0;
+      for (ItemRecord r : history) {
+        if (r.state == STATE_CANCELLED) continue;
+        total++;
+        if (r.state == STATE_DONE) done++;
+        else if (r.state == STATE_DOWNLOADING) act++;
+        else if (r.state == STATE_QUEUED) queued++;
+        else if (r.state == STATE_FAILED) failed++;
+        items.add(r.toSnapshot());
       }
+      return new QueueSnapshot(
+          id,
+          running && !stopAll,
+          total,
+          done,
+          act,
+          queued,
+          failed,
+          running && act > 0 ? totalSpeedText : "",
+          items);
     }
   }
 
   private static volatile DownloadService instance;
   private static volatile Session active;
+  private static volatile Session lastSession;
   private static volatile int lastValidSessionId;
   private static volatile Listener listener;
   private static volatile long pendingOpenBookId;
@@ -269,7 +437,7 @@ public final class DownloadService extends Service {
         scanRunning = true;
         scanDone = 0;
         scanTotal = 0;
-        scanBanner = "책과 표지를 확인하고 있습니다…";
+        scanBanner = "표지 확인 중…";
         scanNotifText = "폴더 목록을 읽고 있습니다…";
       }
     }
@@ -296,7 +464,7 @@ public final class DownloadService extends Service {
                 if (total <= 1) return;
                 scanDone = done;
                 scanTotal = total;
-                String banner = "책과 표지를 확인하고 있습니다… (" + done + " / " + total + ")";
+                String banner = "표지 확인 " + done + " / " + total;
                 scanBanner = banner;
                 scanNotifText = done + " / " + total + "권 확인 중";
                 ScanListener sl = scanListener;
@@ -408,6 +576,67 @@ public final class DownloadService extends Service {
     return s != null && s.running ? s.bannerText : "";
   }
 
+  /** 다운로드 팝업 UI용: 현재 진행 중(또는 방금 끝난) 다운로드 목록과 권별 속도·진행률 스냅샷. */
+  static QueueSnapshot snapshot() {
+    synchronized (LOCK) {
+      Session s = active != null ? active : lastSession;
+      if (s == null) return null;
+      return s.toSnapshotLocked();
+    }
+  }
+
+  /** 대기열 또는 진행 중인 특정 1권만 취소하고 나머지는 계속 받는다. */
+  static boolean cancelItem(Context ctx, String url) {
+    if (url == null || url.isEmpty()) return false;
+    String outer = RemoteBooks.outer(url);
+    RemoteBooks.Cancel toCancel = null;
+    boolean cancelAll = false;
+    synchronized (LOCK) {
+      Session cur = active;
+      if (cur == null || !cur.running || cur.stopAll) return false;
+      ActiveSlot activeSlot = cur.findActiveOuterLocked(outer);
+      if (activeSlot != null) {
+        activeSlot.singleCancelled = true;
+        activeSlot.record.state = STATE_CANCELLED;
+        activeSlot.record.speedText = "";
+        if (cur.openBookId > 0 && activeSlot.target.bookId == cur.openBookId) cur.openBookId = 0L;
+        cur.totalPlanned = Math.max(cur.completedCount, cur.totalPlanned - 1);
+        toCancel = activeSlot.cancel;
+      } else {
+        boolean removed = false;
+        Iterator<Target> it = cur.queue.iterator();
+        while (it.hasNext()) {
+          if (outer.equals(it.next().outerUrl())) {
+            it.remove();
+            removed = true;
+            break;
+          }
+        }
+        if (!removed) return false;
+        ItemRecord rec = cur.recordByOuter.get(outer);
+        if (rec != null) {
+          rec.state = STATE_CANCELLED;
+          rec.speedText = "";
+        }
+        cur.totalPlanned = Math.max(cur.completedCount, cur.totalPlanned - 1);
+        if (cur.activeSlots.isEmpty() && cur.queue.isEmpty()) cancelAll = true;
+      }
+    }
+    if (cancelAll) {
+      cancelActive(ctx);
+      return true;
+    }
+    if (toCancel != null) {
+      RemoteBooks.Cancel c = toCancel;
+      c.markCancelled();
+      EXECUTOR.execute(c::cancel);
+    }
+    Session cur = active;
+    Listener l = listener;
+    if (l != null && cur != null && cur.running) l.onDownloadProgress(cur.id, cur.bannerText);
+    return true;
+  }
+
   static long consumePendingOpenBookId() {
     long id = pendingOpenBookId;
     pendingOpenBookId = 0L;
@@ -452,6 +681,7 @@ public final class DownloadService extends Service {
                 || (cur.activeSlots.size() < maxConcurrentFor(target)
                     && cur.allActiveSupportParallelLocked());
         if (hasFreeParallelSlot) {
+          cur.ensureRecordLocked(target, true);
           cur.queue.addFirst(target);
           if (!existed) cur.totalPlanned++;
           if (cur.remainingLocked() > 1) cur.batchMode = true;
@@ -467,7 +697,10 @@ public final class DownloadService extends Service {
               break;
             }
           }
+          cur.ensureRecordLocked(target, true);
           if (victim != null) {
+            victim.record.state = STATE_QUEUED;
+            victim.record.speedText = "";
             cur.queue.addFirst(victim.target);
             cur.queue.addFirst(target);
             cur.batchMode = true;
@@ -512,6 +745,7 @@ public final class DownloadService extends Service {
         for (Target t : targets) {
           if (RemoteBooks.has(appCtx, t.url)) continue;
           if (!cur.containsOuterLocked(t.outerUrl())) {
+            cur.ensureRecordLocked(t, false);
             cur.queue.addLast(t);
             cur.totalPlanned++;
             added++;
@@ -549,17 +783,19 @@ public final class DownloadService extends Service {
   private static Session createSessionLocked(List<Target> targets, boolean batch, long openBookId) {
     int sid = NEXT_ID.getAndIncrement();
     Session session = new Session(sid, batch, openBookId);
+    for (Target t : targets) session.ensureRecordLocked(t, false);
     session.queue.addAll(targets);
     session.totalPlanned = targets.size();
     Target first = targets.get(0);
     String origin = WebDav.isPikPak(first.url) ? "PikPak" : "PC";
     session.notifTitle =
         batch
-            ? (targets.size() > 1 ? "[1/" + targets.size() + "] " : "") + origin + "에서 미리 받는 중"
+            ? (targets.size() > 1 ? "[0/" + targets.size() + "] " : "") + origin + "에서 미리 받는 중"
             : origin + "에서 받는 중";
     session.notifText = first.title.isEmpty() ? "다운로드 준비 중…" : first.title;
-    session.bannerText = batch ? "미리 받기를 시작합니다…" : "책을 여는 중…";
+    session.bannerText = batch ? "다운로드 준비 중…" : "책을 여는 중…";
     active = session;
+    lastSession = session;
     lastValidSessionId = sid;
     return session;
   }
@@ -592,7 +828,11 @@ public final class DownloadService extends Service {
               || (session.activeSlots.size() < maxConc && session.allActiveSupportParallelLocked());
       if (!canStart) break;
       session.queue.pollFirst();
-      ActiveSlot slot = new ActiveSlot(next, new RemoteBooks.Cancel());
+      ItemRecord rec = session.ensureRecordLocked(next, false);
+      rec.state = STATE_DOWNLOADING;
+      rec.speed.reset();
+      rec.speedText = "";
+      ActiveSlot slot = new ActiveSlot(next, rec, new RemoteBooks.Cancel());
       session.activeSlots.add(slot);
       session.runningWorkers++;
       EXECUTOR.execute(() -> runSlot(appCtx, session, slot));
@@ -622,6 +862,12 @@ public final class DownloadService extends Service {
         prev.stopAll = true;
         prev.running = false;
         prev.queue.clear();
+        for (ItemRecord r : prev.history) {
+          if (r.state == STATE_QUEUED || r.state == STATE_DOWNLOADING) {
+            r.state = STATE_CANCELLED;
+            r.speedText = "";
+          }
+        }
         if (!prev.activeSlots.isEmpty()) {
           toCancel = new ArrayList<>(prev.activeSlots.size());
           for (ActiveSlot slot : prev.activeSlots) toCancel.add(slot.cancel);
@@ -652,7 +898,14 @@ public final class DownloadService extends Service {
     slot.doneBytes = done;
     slot.totalBytes = total;
     long now = System.currentTimeMillis();
-    String rate = session.recordAndFormatSpeed(delta, now);
+    String itemRate = slot.record.speed.record(delta, now);
+    String totalRate = session.totalSpeed.record(delta, now);
+    int itemPct = total > 0 ? (int) Math.min(100, done * 100 / total) : 0;
+    slot.record.doneBytes = done;
+    slot.record.totalBytes = total;
+    slot.record.percent = itemPct;
+    slot.record.speedText = itemRate;
+    session.totalSpeedText = totalRate;
 
     int activeCount;
     int completed;
@@ -684,43 +937,43 @@ public final class DownloadService extends Service {
     int pct = sumTotal > 0 ? (int) Math.min(100, sumDone * 100 / sumTotal) : 0;
     String actionLabel =
         openingActive && activeCount == 1 ? "받는 중" : (batchMode ? "미리 받는 중" : "받는 중");
-    String prefix;
+    String banner;
     if (activeCount > 1) {
-      prefix = "[" + completed + "/" + totalPlanned + " · " + activeCount + "권 동시] ";
+      banner =
+          activeCount
+              + "권 동시 · 완료 "
+              + completed
+              + "/"
+              + totalPlanned
+              + (totalRate.isEmpty() ? "" : " · 총 " + totalRate);
+    } else if (totalPlanned > 1) {
+      banner =
+          "완료 "
+              + completed
+              + "/"
+              + totalPlanned
+              + " · "
+              + pct
+              + "%"
+              + (totalRate.isEmpty() ? "" : " · " + totalRate);
     } else {
-      int curPos = Math.min(totalPlanned, completed + 1);
-      prefix = totalPlanned > 1 ? "[" + curPos + "/" + totalPlanned + "] " : "";
+      banner = "받는 중 " + pct + "%" + (totalRate.isEmpty() ? "" : " · " + totalRate);
     }
-    String banner =
-        String.format(
-            Locale.KOREA,
-            "%s%s에서 %s %d%%  ·  %d / %dMB%s",
-            prefix,
-            origin,
-            actionLabel,
-            pct,
-            sumDone >> 20,
-            sumTotal >> 20,
-            rate);
-    String titlePart;
-    if (activeCount > 1) {
-      titlePart =
-          (firstTitle.isEmpty()
-                  ? activeCount + "권 동시"
-                  : firstTitle + " 외 " + (activeCount - 1) + "권")
-              + " · ";
-    } else {
-      titlePart = firstTitle.isEmpty() ? "" : firstTitle + " · ";
-    }
+    String prefix =
+        activeCount > 1
+            ? "[완료 " + completed + "/" + totalPlanned + " · " + activeCount + "권 동시] "
+            : (totalPlanned > 1 ? "[완료 " + completed + "/" + totalPlanned + "] " : "");
+    String titlePart =
+        activeCount > 1
+            ? (firstTitle.isEmpty()
+                    ? activeCount + "권 동시"
+                    : firstTitle + " 외 " + (activeCount - 1) + "권")
+                + " · "
+            : (firstTitle.isEmpty() ? "" : firstTitle + " · ");
+    String ratePart =
+        totalRate.isEmpty() ? "" : (" · " + (activeCount > 1 ? "총 " : "") + totalRate);
     String nText =
-        titlePart
-            + pct
-            + "% ("
-            + (sumDone >> 20)
-            + "/"
-            + (sumTotal >> 20)
-            + "MB)"
-            + (rate.isEmpty() ? "" : rate.replace("  ·  ", " · "));
+        titlePart + pct + "% (" + (sumDone >> 20) + "/" + (sumTotal >> 20) + "MB)" + ratePart;
     session.notifTitle = prefix + origin + "에서 " + actionLabel;
     session.percent = pct;
     session.bannerText = banner;
@@ -763,8 +1016,8 @@ public final class DownloadService extends Service {
         saved = true;
       }
     } catch (InterruptedIOException interrupted) {
-      // 선점(preempted) 또는 전체 취소 시에는 오류로 기록하지 않는다.
-      if (!slot.preempted && !session.stopAll && active == session) {
+      // 선점(preempted) · 개별 취소(singleCancelled) · 전체 취소 시에는 오류로 기록하지 않는다.
+      if (!slot.preempted && !slot.singleCancelled && !session.stopAll && active == session) {
         itemFailure = interrupted;
       }
     } catch (Exception err) {
@@ -784,12 +1037,21 @@ public final class DownloadService extends Service {
       session.activeSlots.remove(slot);
       session.runningWorkers = Math.max(0, session.runningWorkers - 1);
       boolean sessionAlive = (active == session && !session.stopAll && session.running);
-      if (saved && sessionAlive) {
+      if (saved && sessionAlive && !slot.singleCancelled) {
+        long sz = slot.totalBytes > 0 ? slot.totalBytes : RemoteBooks.file(appCtx, t.url).length();
+        slot.record.doneBytes = sz;
+        slot.record.totalBytes = sz;
+        slot.record.percent = 100;
+        slot.record.speedText = "";
+        slot.record.state = STATE_DONE;
         session.completedCount++;
         openNow = session.openBookId > 0 && t.bookId == session.openBookId;
         if (openNow) session.openBookId = 0L;
         notifySaved = true;
-      } else if (itemFailure != null && sessionAlive) {
+      } else if (itemFailure != null && sessionAlive && !slot.singleCancelled) {
+        slot.record.state = STATE_FAILED;
+        slot.record.speedText = "";
+        slot.record.errorText = Library.reason(itemFailure);
         if (session.openBookId > 0 && t.bookId == session.openBookId) session.openBookId = 0L;
         if (session.firstItemError == null) session.firstItemError = itemFailure;
         String label = t.title.isEmpty() ? "항목" : t.title;

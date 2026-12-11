@@ -65,6 +65,42 @@ public class OrderTest {
   }
 
   @Test
+  public void leadingCategoryAndDelimitedPrefixesAreStrippedSafely() {
+    String key = Order.seriesKey("원피스");
+    String[] sameOnePiece = {
+      "코믹-원피스 1권.zip",
+      "원피스 2권.zip",
+      "코믹_원피스 3권.zip",
+      "코믹 원피스 4권.zip",
+      "만화-원피스 5권.zip",
+      "완결-코믹-원피스 6권.zip",
+      "[정발] 코믹 - 원피스 7권.zip",
+      "코믹: 원피스 8권.zip",
+      "코믹/원피스 9권.zip",
+      "[코믹] 원피스 10권.zip"
+    };
+    for (int i = 0; i < sameOnePiece.length; i++) {
+      String f = sameOnePiece[i];
+      assertEquals(f, "원피스", Order.series(f));
+      assertEquals(f, key, Order.seriesKey(Order.series(f)));
+      assertEquals(f, i + 1, Order.volume(f).number);
+      assertEquals(
+          f, "원피스 " + (i + 1) + "권", Order.volumeDisplayTitle("원피스", Order.stem(f), "", true));
+    }
+    assertEquals("원피스 1권", Order.shelfTitle("코믹-원피스 1권", true));
+    assertEquals("화산귀환", Order.series("무협: 화산귀환 1권.zip"));
+    assertEquals("Naruto", Order.series("manga-Naruto 1권.zip"));
+    assertEquals("나 혼자만 레벨업", Order.series("웹툰-나 혼자만 레벨업 1권.zip"));
+
+    // 오탐 방지: 제목 자체가 '만화 1권'이거나 '수정/Raw/Digital'로 시작하는 정상 작품명은 훼손하지 않는다.
+    assertEquals("만화", Order.series("만화 1권.zip"));
+    assertEquals(1, Order.volume("만화 1권.zip").number);
+    assertEquals("수정 공주", Order.series("수정 공주 1권.zip"));
+    assertEquals("Raw Hero", Order.series("Raw Hero 1권.zip"));
+    assertEquals("Digital Devil", Order.series("Digital Devil 1권.zip"));
+  }
+
+  @Test
   public void volumeNames() {
     assertEquals("하늘", Order.series("하늘 02권.zip"));
     assertEquals("Atlas", Order.series("Atlas 10.cbz"));

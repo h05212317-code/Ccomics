@@ -663,6 +663,90 @@ public class ReaderFrameTest {
     assertFalse(g.canScrollVertically(1));
   }
 
+  /** 상태 문구(표지 확인/다운로드)가 최상단 바 빈 공간에 표시돼 책장 UI가 아래로 밀리지 않아야 한다. */
+  @Test
+  @Config(qualifiers = "w1000dp-h600dp")
+  public void statusBannerLivesInTopBarWithoutShiftingBookshelf() {
+    host.frame = new android.widget.FrameLayout(host);
+    host.setContentView(host.frame);
+    host.books = host.db.books();
+    host.groups.clear();
+    for (Library.Book b : host.books)
+      host.groups.computeIfAbsent(b.grp, k -> new java.util.ArrayList<>()).add(b);
+    int w = host.dp(1000), h = host.dp(600);
+    for (String sel : new String[] {"", host.books.get(0).grp}) {
+      host.selected = sel;
+      host.scanMessage = "";
+      host.renderLibrary();
+      host.frame.measure(
+          android.view.View.MeasureSpec.makeMeasureSpec(w, 1073741824),
+          android.view.View.MeasureSpec.makeMeasureSpec(h, 1073741824));
+      host.frame.layout(0, 0, w, h);
+      android.view.View topBar = host.root.getChildAt(0);
+      android.view.View body = host.root.getChildAt(host.root.getChildCount() - 1);
+      int bodyTopBefore = body.getTop();
+      assertEquals(android.view.View.GONE, host.scanBanner.getVisibility());
+      // scanBanner는 최상단 바 안에 들어 있어야 한다.
+      android.view.ViewParent p = host.scanBanner.getParent();
+      boolean insideTopBar = false;
+      while (p != null) {
+        if (p == topBar) {
+          insideTopBar = true;
+          break;
+        }
+        p = p.getParent();
+      }
+      assertTrue("scanBanner must live inside top bar", insideTopBar);
+
+      host.scanMessage = "표지 확인 12 / 291";
+      host.updateScanBanner();
+      host.frame.measure(
+          android.view.View.MeasureSpec.makeMeasureSpec(w, 1073741824),
+          android.view.View.MeasureSpec.makeMeasureSpec(h, 1073741824));
+      host.frame.layout(0, 0, w, h);
+      assertEquals(android.view.View.VISIBLE, host.scanBanner.getVisibility());
+      assertEquals("bookshelf must not shift vertically", bodyTopBefore, body.getTop());
+    }
+  }
+
+  /** 여러 개로 나뉜 작품을 선택해 하나의 대표 작품으로 합치면 권 제목도 대상 작품명으로 통일되어야 한다. */
+  @Test
+  public void mergeMultipleSeriesUnifiesIntoChosenTargetTitle() {
+    host.frame = new android.widget.FrameLayout(host);
+    host.setContentView(host.frame);
+    host.db.exec(
+        "UPDATE books SET title='특수접두-원피스 1권',series='특수접두 원피스',grp='series:split1',pages=120 WHERE id=1");
+    host.db.exec(
+        "INSERT INTO books(id,title,series,grp,pages,rating) VALUES(2,'원피스 2권','원피스','series:원피스',130,5)");
+    host.db.exec(
+        "INSERT INTO books(id,title,series,grp,pages,rating) VALUES(3,'별도분류 원피스 3권','별도분류 원피스','series:split3',140,4)");
+    host.books = host.db.books();
+    host.groups.clear();
+    for (Library.Book b : host.books)
+      host.groups.computeIfAbsent(b.grp, k -> new java.util.ArrayList<>()).add(b);
+    host.entries.clear();
+    host.ensureEntries();
+
+    int merged =
+        host.mergeSeriesGroups(
+            java.util.Arrays.asList("series:split1", "series:원피스", "series:split3"),
+            "series:원피스");
+    assertEquals(2, merged);
+    java.util.List<Library.Book> after = host.db.books();
+    assertEquals(3, after.size());
+    Order.sortBooks(after);
+    for (int i = 0; i < after.size(); i++) {
+      Library.Book b = after.get(i);
+      assertEquals("series:원피스", b.grp);
+      assertEquals("원피스", b.series);
+      assertTrue(b.manualGroup);
+      assertEquals(5, b.rating);
+      assertEquals(
+          "원피스 " + (i + 1) + "권",
+          Order.volumeDisplayTitle("원피스", b.title, b.comicNumber, true));
+    }
+  }
+
   @Test
   public void ratingGroupingToggleIsIndependentOfSortAndCustomOrderRespectsRatingBoundary()
       throws Exception {

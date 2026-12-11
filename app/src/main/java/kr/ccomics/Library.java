@@ -381,7 +381,7 @@ final class Library extends SQLiteOpenHelper {
 
   /** WebDAV 하위 폴더들을 병렬 탐색해 초기 색인 목록 수집 지연을 줄인다(다운로드 중에는 양보). */
   private void scanWebDavTree(String rootUrl, String auth, IndexBatch batch) throws Exception {
-    final int workers = WebDav.isPikPak(rootUrl) ? 5 : 6;
+    final int workers = 8;
     final ArrayDeque<String> queue = new ArrayDeque<>();
     final HashSet<String> visited = new HashSet<>();
     final java.util.concurrent.atomic.AtomicReference<Exception> failure =
@@ -443,10 +443,10 @@ final class Library extends SQLiteOpenHelper {
   }
 
   /** 한 번 갱신에서 일시 오류(끊김·시간 초과·429 등)로 실패한 책을 다시 확인하기 전 쉬는 간격(차례별). */
-  static final long[] WEBDAV_RETRY_DELAYS_MS = {1500L, 4000L};
+  static final long[] WEBDAV_RETRY_DELAYS_MS = {1200L, 3000L};
 
   /**
-   * WebDAV 원격 책 표지·쪽수 색인을 무디스크 QuickChannel + DB 배치 커밋으로 고속 처리한다. 실패한 책은
+   * WebDAV 원격 책 표지·쪽수 색인을 8개 스레드 + 무디스크 QuickChannel + DB 배치 커밋으로 고속 처리한다. 실패한 책은
    * 같은 갱신 안에서 직링크 캐시를 비우고 잠시 쉬었다가 동시 연결을 줄여 다시 확인하며, 마지막까지 실패한 책만 오류로 남긴다.
    */
   private void indexPendingWebDav(long token, ArrayList<Long> pending, Notice notice, boolean pikpak) {
@@ -463,8 +463,140 @@ final class Library extends SQLiteOpenHelper {
         }
       }
       boolean last = attempt == WEBDAV_RETRY_DELAYS_MS.length;
-      int maxWorkers = attempt == 0 ? (pikpak ? 4 : 6) : (last ? 1 : 2);
+      int maxWorkers = attempt == 0 ? 8 : (last ? 1 : 2);
       round = indexWebDavRound(token, round, pending, notice, done, total, maxWorkers, last);
+    }
+  }
+
+  /** 로컬 저장소(SAF) 책 표지·쪽수 색인을 멀티코어 병렬 + DB 배치 커밋으로 고속 처리한다. */
+  private void indexPendingLocal(long token, ArrayList<Long> pending, Notice notice) {
+    final int maxWorkers = Math.min(4, Math.max(2, Runtime.getRuntime().availableProcessors() / 2));
+    final int workers = Math.min(maxWorkers, Math.max(1, pending.size()));
+    final ArrayDeque<Long> queue = new ArrayDeque<>(pending);
+    final Object queueLock = new Object();
+    final Object dbLock = new Object();
+    final List<Runnable> dbWrites = new ArrayList<>(24);
+    final int[] active = {0};
+    final int[] done = {0};
+    final int[] total = {pending.size()};
+    final Runnable flushDb =
+        () -> {
+          synchronized (dbLock) {
+            if (dbWrites.isEmpty()) return;
+            SQLiteDatabase database = getWritableDatabase();
+            database.beginTransactionNonExclusive();
+            try {
+              for (Runnable r : dbWrites) r.run();
+              database.setTransactionSuccessful();
+            } finally {
+              database.endTransaction();
+              dbWrites.clear();
+            }
+          }
+        };
+    java.util.concurrent.ExecutorService pool =
+        java.util.concurrent.Executors.newFixedThreadPool(workers);
+    try {
+      for (int w = 0; w < workers; w++) {
+        pool.execute(
+            () -> {
+              while (true) {
+                long id;
+                synchronized (queueLock) {
+                  while (queue.isEmpty() && active[0] > 0) {
+                    try {
+                      queueLock.wait();
+                    } catch (InterruptedException e) {
+                      return;
+                    }
+                  }
+                  if (queue.isEmpty()) return;
+                  id = queue.remove();
+                  active[0]++;
+                }
+                try {
+                  Book b = get(id);
+                  if (b == null) continue;
+                  try (Archive a = open(b)) {
+                    int index = 0;
+                    for (int i = 0; i < a.pages.size(); i++)
+                      if (a.name(i).equals(b.cover)) {
+                        index = i;
+                        break;
+                      }
+                    Bitmap image = a.decodeCover(index, 320, 480);
+                    writeCover(id, image);
+                    image.recycle();
+                    int pageCount = a.pages.size();
+                    String fp = a.fingerprint();
+                    Archive.ComicInfo ci = a.comicInfo;
+                    boolean shouldFlush;
+                    synchronized (dbLock) {
+                      dbWrites.add(
+                          () -> {
+                            exec(
+                                "UPDATE books SET pages=?,page=min(page,?),done=CASE WHEN done=1 AND ?>pages THEN 0 ELSE done END,fingerprint=?,error='',bundle=0 WHERE id=?",
+                                pageCount,
+                                pageCount - 1,
+                                pageCount,
+                                fp,
+                                id);
+                            applyComicInfo(b, ci);
+                          });
+                      shouldFlush = dbWrites.size() >= 16;
+                    }
+                    if (shouldFlush) flushDb.run();
+                  } catch (Archive.Bundle bundle) {
+                    flushDb.run();
+                    ArrayList<Long> added = new ArrayList<>();
+                    synchronized (dbLock) {
+                      exec("UPDATE books SET bundle=1,pages=0,error='' WHERE id=?", id);
+                      expandBundle(b, bundle.volumes, token, added);
+                      pending.addAll(added);
+                    }
+                    if (!added.isEmpty()) {
+                      synchronized (queueLock) {
+                        queue.addAll(added);
+                        total[0] += added.size();
+                        queueLock.notifyAll();
+                      }
+                    }
+                  } catch (Exception e) {
+                    String errMsg = reason(e);
+                    boolean shouldFlush;
+                    synchronized (dbLock) {
+                      dbWrites.add(() -> exec("UPDATE books SET error=? WHERE id=?", errMsg, id));
+                      shouldFlush = dbWrites.size() >= 16;
+                    }
+                    if (shouldFlush) flushDb.run();
+                  }
+                  int finished, curTotal;
+                  synchronized (queueLock) {
+                    finished = ++done[0];
+                    curTotal = total[0];
+                  }
+                  notice.progress(finished, curTotal);
+                  if (finished % 20 == 0) {
+                    flushDb.run();
+                    notice.changed();
+                  }
+                } finally {
+                  synchronized (queueLock) {
+                    active[0]--;
+                    queueLock.notifyAll();
+                  }
+                }
+              }
+            });
+      }
+      pool.shutdown();
+      pool.awaitTermination(30, java.util.concurrent.TimeUnit.MINUTES);
+      flushDb.run();
+    } catch (InterruptedException ignored) {
+      Thread.currentThread().interrupt();
+    } finally {
+      flushDb.run();
+      pool.shutdownNow();
     }
   }
 
@@ -522,10 +654,7 @@ final class Library extends SQLiteOpenHelper {
                   active[0]++;
                 }
                 try {
-                  Book b;
-                  synchronized (dbLock) {
-                    b = get(id);
-                  }
+                  Book b = get(id);
                   if (b == null) continue;
                   try (Archive a = openForScan(b)) {
                     int index = 0;
@@ -553,7 +682,7 @@ final class Library extends SQLiteOpenHelper {
                                 id);
                             applyComicInfo(b, ci);
                           });
-                      shouldFlush = dbWrites.size() >= 8;
+                      shouldFlush = dbWrites.size() >= 16;
                     }
                     if (shouldFlush) flushDb.run();
                   } catch (Archive.Bundle bundle) {
@@ -581,7 +710,7 @@ final class Library extends SQLiteOpenHelper {
                     boolean shouldFlush;
                     synchronized (dbLock) {
                       dbWrites.add(() -> exec("UPDATE books SET error=? WHERE id=?", errMsg, id));
-                      shouldFlush = dbWrites.size() >= 8;
+                      shouldFlush = dbWrites.size() >= 16;
                     }
                     if (shouldFlush) flushDb.run();
                   }
@@ -591,7 +720,7 @@ final class Library extends SQLiteOpenHelper {
                     curTotal = total[0];
                   }
                   notice.progress(finished, curTotal);
-                  if (finished % 8 == 0) {
+                  if (finished % 20 == 0) {
                     flushDb.run();
                     notice.changed();
                   }
@@ -695,6 +824,8 @@ final class Library extends SQLiteOpenHelper {
     if (rules.getInt(rulesKey, 0) < RULES) recheckBundles(source, token, pending);
     if (isWebDav && !pending.isEmpty()) {
       indexPendingWebDav(token, pending, notice, WebDav.isPikPak(url));
+    } else if (!url.startsWith("smb://") && pending.size() > 1) {
+      indexPendingLocal(token, pending, notice);
     } else {
       int n = 0;
       for (int k = 0; k < pending.size(); k++) {
@@ -758,7 +889,7 @@ final class Library extends SQLiteOpenHelper {
   /** 인식 규칙이 바뀐 뒤 한 번, 이미 열리던 책 중 권 ZIP 묶음인 것을 찾아 권별로 나눈다. */
   static final int RULES = 5;
   /** 로컬 DB 제목·시리즈 재정리 버전(저장소 재접속 없이 백그라운드 1회 실행). */
-  static final int RENORM_VERSION = 10;
+  static final int RENORM_VERSION = 11;
 
   final java.util.concurrent.ConcurrentHashMap<Long, Integer> coverVersions =
       new java.util.concurrent.ConcurrentHashMap<>();
@@ -1225,7 +1356,7 @@ final class Library extends SQLiteOpenHelper {
     Bitmap thumb = Bitmap.createScaledBitmap(image, w, h, true);
     File temp = File.createTempFile("thumb-", null, covers);
     try (FileOutputStream out = new FileOutputStream(temp)) {
-      if (!thumb.compress(Bitmap.CompressFormat.JPEG, 88, out)) throw new IOException("표지 저장 실패");
+      if (!thumb.compress(Bitmap.CompressFormat.JPEG, 84, out)) throw new IOException("표지 저장 실패");
     } finally {
       if (thumb != image) thumb.recycle();
     }

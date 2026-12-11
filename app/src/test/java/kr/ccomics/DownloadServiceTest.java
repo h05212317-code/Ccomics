@@ -319,6 +319,7 @@ public class DownloadServiceTest {
         inFlightPerBook = new java.util.concurrent.ConcurrentHashMap<>();
     Set<String> seenBooks = java.util.concurrent.ConcurrentHashMap.newKeySet();
     CountDownLatch threeBooksEntered = new CountDownLatch(3);
+    CountDownLatch sixReqsEntered = new CountDownLatch(6);
     java.util.concurrent.atomic.AtomicInteger peakBooks = new java.util.concurrent.atomic.AtomicInteger();
     java.util.concurrent.atomic.AtomicInteger activeReqs = new java.util.concurrent.atomic.AtomicInteger();
     java.util.concurrent.atomic.AtomicInteger peakReqs = new java.util.concurrent.atomic.AtomicInteger();
@@ -340,8 +341,10 @@ public class DownloadServiceTest {
                   .computeIfAbsent(key, k -> new java.util.concurrent.atomic.AtomicInteger())
                   .incrementAndGet();
               if (seenBooks.add(key)) threeBooksEntered.countDown();
+              sixReqsEntered.countDown();
               try {
                 threeBooksEntered.await(2, TimeUnit.SECONDS);
+                sixReqsEntered.await(2, TimeUnit.SECONDS);
               } catch (InterruptedException ignored) {
               }
               int activeBooksNow = 0;
@@ -406,6 +409,94 @@ public class DownloadServiceTest {
       assertTrue("expected full parallel connections across books, peakReqs=" + peakReqs.get(), peakReqs.get() >= 6);
       assertTrue("expected multi-book banner text, got: " + multiBanner.get(), multiBanner.get().contains("권 동시"));
     } finally {
+      DownloadService.testConcurrentOverride = 0;
+      DownloadService.setListener(null);
+      DownloadService.cancelActive(ctx);
+      RemoteBooks.clear(ctx);
+      s.shutdown();
+    }
+  }
+
+  @Test
+  public void queueSnapshotPreservesEnqueueOrderSingleCancelAndPopupRenders() throws Exception {
+    byte[][] payloads = new byte[4][];
+    for (int i = 0; i < payloads.length; i++) {
+      payloads[i] = new byte[2_400_000];
+      new Random(110 + i).nextBytes(payloads[i]);
+    }
+    CountDownLatch holdSecond = new CountDownLatch(1);
+    MockWebServer s = new MockWebServer();
+    s.setDispatcher(
+        new Dispatcher() {
+          public MockResponse dispatch(RecordedRequest r) {
+            String path = r.getPath();
+            int idx = path.contains("q0") ? 0 : path.contains("q1") ? 1 : path.contains("q2") ? 2 : 3;
+            boolean isProbe = "bytes=0-0".equals(r.getHeader("Range"));
+            if (!isProbe && idx <= 2) {
+              try {
+                holdSecond.await(4, TimeUnit.SECONDS);
+              } catch (InterruptedException ignored) {
+              }
+            }
+            return RemoteBooksTest.range(payloads[idx], r, 256_000);
+          }
+        });
+    s.start();
+    Context ctx = RuntimeEnvironment.getApplication();
+    RemoteBooks.clear(ctx);
+    DownloadService.testConcurrentOverride = 3;
+    List<DownloadService.Target> targets = new ArrayList<>();
+    for (int i = 0; i < 4; i++) {
+      targets.add(
+          new DownloadService.Target(
+              300L + i, s.url("/pikpak/q" + i + ".zip").toString(), "원피스 " + (i + 1) + "권", ""));
+    }
+    try {
+      DownloadService.enqueueBatch(ctx, targets);
+      Thread.sleep(120);
+      DownloadService.QueueSnapshot snap = DownloadService.snapshot();
+      assertNotNull(snap);
+      assertTrue(snap.running);
+      assertEquals(4, snap.items.size());
+      // 추가 순서대로 앞순서가 위에 배치되어야 한다.
+      for (int i = 0; i < 4; i++) {
+        assertEquals("원피스 " + (i + 1) + "권", snap.items.get(i).title);
+      }
+      assertEquals(DownloadService.STATE_QUEUED, snap.items.get(3).state);
+
+      // 팝업 박스 열기 · 닫기 렌더링 검증
+      Main host = Robolectric.buildActivity(Main.class).get();
+      host.prefs = host.getSharedPreferences("dl-popup-test", 0);
+      host.frame = new android.widget.FrameLayout(host);
+      host.setContentView(host.frame);
+      host.theme();
+      host.showDownloadQueuePopup();
+      assertTrue(host.downloadPopupOpen);
+      assertNotNull(host.downloadPopupScrim);
+      assertEquals(4, host.downloadPopupList.getChildCount());
+      host.onBackPressed();
+      assertFalse(host.downloadPopupOpen);
+      assertNull(host.downloadPopupScrim);
+
+      // 대기 중인 4번째 책만 개별 취소하고 앞 3권은 끝까지 완료된다.
+      assertTrue(DownloadService.cancelItem(ctx, targets.get(3).url));
+      holdSecond.countDown();
+      long deadline = System.currentTimeMillis() + 20_000;
+      while (DownloadService.isRunning() && System.currentTimeMillis() < deadline) {
+        Thread.sleep(40);
+      }
+      assertFalse(DownloadService.isRunning());
+      assertTrue(RemoteBooks.has(ctx, targets.get(0).url));
+      assertTrue(RemoteBooks.has(ctx, targets.get(1).url));
+      assertTrue(RemoteBooks.has(ctx, targets.get(2).url));
+      assertFalse(RemoteBooks.has(ctx, targets.get(3).url));
+      DownloadService.QueueSnapshot doneSnap = DownloadService.snapshot();
+      assertNotNull(doneSnap);
+      assertFalse(doneSnap.running);
+      assertEquals(3, doneSnap.doneCount);
+      assertEquals(3, doneSnap.items.size());
+    } finally {
+      holdSecond.countDown();
       DownloadService.testConcurrentOverride = 0;
       DownloadService.setListener(null);
       DownloadService.cancelActive(ctx);

@@ -46,7 +46,8 @@ final class Order {
           + "리디북스|리디|ridibooks|ridi|알라딘|예스24|yes24|교보문고|교보|카카오페이지|카카오|네이버시리즈|봄툰|레진|미스터블루|원스토어|북큐브|"
           + "19금|15금|19\\+|15\\+|19세|15세|"
           + "scans?|raw|digital|hq|mq|lq|fhd|qhd|4k|fixed|edited|upscale|kor|korean|fin|end|v[12]|"
-          + "다운|down|만화책|만화|comics?|jpg|png|webp|zip|rar|cbz|cbr|pdf|"
+          + "다운|down|만화책|만화|코믹스?|웹툰|일만화?|한만화?|무협|순정|성인|판타지|로맨스|bl|gl|"
+          + "comics?|manga|manhwa|webtoon|jpg|png|webp|zip|rar|cbz|cbr|pdf|"
           + "\\d{3,5}\\s*px|(?:720|1080|1440|2160)p)";
 
   /** 괄호 없이 제목 끝·중간에 등장해도 일반 만화 제목을 훼손하지 않는 명확한 파일/스캔 메타 토큰. */
@@ -121,6 +122,36 @@ final class Order {
 
   private static final Pattern LEADING_WEBTOON =
       Pattern.compile("(?iu)^\\s*(?:\\[\\s*웹툰\\s*\\]|웹툰\\s+)");
+
+  /**
+   * 맨 앞에 구분자(-, _, :, /, |, ·)로 붙은 분류·출처·판본 접두사.
+   * 예: '코믹-원피스 1권', '코믹_원피스 1권', '만화 - 원피스', '정발-체인소 맨', '무협: 화산귀환'.
+   */
+  private static final Pattern LEADING_DELIMITED_PREFIX =
+      Pattern.compile(
+          "(?iu)^\\s*(?:코믹스?|만화책|만화|웹툰|일만화?|한만화?|무협|순정|판타지|액션|로맨스|일상|공포|추리|스포츠|학원|이세계|성인|bl|gl|tl|"
+              + "정발본|정발판|정발|정식발매|정식판|정식|스캔본|스캔판|스캔|원본|공금|번역본|(?:AI\\s*)?번역|"
+              + "완결|미완결|미완|연재중|연재|단행본|전자책|e-?book|e북|고화질판?|저화질판?|"
+              + "무삭제|무수정|무검열|개정판|완전판|신장판|애장판|소장판|특장판|한정판|일반판|컬러판?|풀컬러|"
+              + "리디북스|리디|카카오페이지|카카오|네이버시리즈|네이버|알라딘|교보문고|교보|예스24|yes24|"
+              + "19금|15금|19\\+|15\\+|comics?|manga|manhwa|webtoon|raw|scans?|digital|hq|kor)"
+              + "\\s*[-–—_:/|·]+\\s*");
+
+  /**
+   * 맨 앞에 공백으로 붙은 명확한 분류·메타 접두사(일반 작품명 단어 '수정/Raw/Digital' 등은 제외).
+   * 뒤쪽 나머지가 권 번호만 남는 경우(예: '만화 1권')는 제거하지 않는다.
+   */
+  private static final Pattern LEADING_SPACE_PREFIX =
+      Pattern.compile(
+          "(?iu)^\\s*(?:코믹스?|만화책|만화|웹툰|일만화?|한만화?|단행본|전자책|e-?book|e북|"
+              + "정발본|정발판|정발|스캔본|스캔판|스캔|원본|공금|완결|미완결|미완|"
+              + "고화질판?|저화질판?|무삭제|무수정|무검열|개정판|완전판|신장판|애장판|특장판|한정판|컬러판|풀컬러|"
+              + "리디북스|19금|15금|19\\+|15\\+|comics|manga|manhwa|webtoon)\\s+");
+
+  /** 접두사를 떼고 남는 문자열이 권/화/범위 표기뿐인지 확인해 '만화 1권' 같은 제목 훼손을 막는다. */
+  private static final Pattern ONLY_VOLUME_OR_RANGE =
+      Pattern.compile(
+          "(?iu)^(?:(?:제|第|vol(?:ume)?\\.?|ch(?:apter)?\\.?|ep(?:isode)?\\.?|no\\.?|v\\.?|#|전)\\s*)?\\d+(?:\\.\\d+)?(?:\\s*[~\\-–—〜]\\s*\\d+(?:\\.\\d+)?)?\\s*(?:권|화|편|회|巻|완결|완|完)?$");
 
   private static final Pattern AUTHOR_CREDIT_TAIL =
       Pattern.compile(
@@ -462,6 +493,7 @@ final class Order {
     if (rawStem.isEmpty()) return new Volume("", -1);
     String[] distinctHolder = {""};
     rawStem = stripRawTrailingHashtags(rawStem, distinctHolder);
+    rawStem = stripRawLeadingPrefixes(rawStem);
     String name = fastNormalizeSpaces(rawStem);
     if (name.isEmpty()) return new Volume("", -1);
     name = stripCopySuffix(name);
@@ -749,6 +781,39 @@ final class Order {
     return a + "~" + b + unit;
   }
 
+  /** 밑줄(_)이 공백으로 바뀌기 전에 '코믹_원피스', '코믹-원피스', '[정발] 코믹-원피스' 등 구분자 접두사를 제거한다. */
+  private static String stripRawLeadingPrefixes(String raw) {
+    if (raw == null || raw.isEmpty()) return "";
+    String s = raw.trim(), before;
+    do {
+      before = s;
+      if (s.isEmpty()) break;
+      Matcher dm = LEADING_DELIMITED_PREFIX.matcher(s);
+      if (dm.find()) {
+        String rest = s.substring(dm.end()).trim();
+        if (!rest.isEmpty() && !ONLY_VOLUME_OR_RANGE.matcher(rest).matches()) {
+          s = rest;
+          continue;
+        }
+      }
+      char c0 = s.charAt(0);
+      if (c0 == '[' || c0 == '(' || c0 == '{' || c0 == '【') {
+        Matcher bm = LEADING_BRACKET_ONE.matcher(s);
+        if (bm.find()) {
+          String block = bm.group(1);
+          if (!VOLUME_BRACKET.matcher(block).matches()) {
+            String rest = s.substring(bm.end()).trim();
+            if (!rest.isEmpty() && !ONLY_VOLUME_OR_RANGE.matcher(rest).matches()) {
+              s = rest;
+              continue;
+            }
+          }
+        }
+      }
+    } while (!s.equals(before));
+    return s;
+  }
+
   private static String stripLeadingNoise(String title) {
     if (title.isEmpty()) return title;
     String s = title, before;
@@ -758,11 +823,11 @@ final class Order {
       char c0 = s.charAt(0);
       if (c0 == '[' || c0 == '웹' || Character.isWhitespace(c0)) {
         String next = LEADING_WEBTOON.matcher(s).replaceFirst("").trim();
-        if (!next.isEmpty()) s = next;
+        if (!next.isEmpty() && !ONLY_VOLUME_OR_RANGE.matcher(next).matches()) s = next;
       }
       if (!s.isEmpty() && s.charAt(0) == '#') {
         String next = LEADING_NOISE_HASHTAG.matcher(s).replaceFirst("").trim();
-        if (!next.isEmpty()) s = next;
+        if (!next.isEmpty() && !ONLY_VOLUME_OR_RANGE.matcher(next).matches()) s = next;
       }
       while (!s.isEmpty() && (s.charAt(0) == '[' || s.charAt(0) == '(' || s.charAt(0) == '{' || s.charAt(0) == '【')) {
         Matcher m = LEADING_BRACKET_ONE.matcher(s);
@@ -772,6 +837,22 @@ final class Order {
         String rest = s.substring(m.end()).trim();
         if (rest.isEmpty()) break;
         s = rest;
+      }
+      Matcher dm = LEADING_DELIMITED_PREFIX.matcher(s);
+      if (dm.find()) {
+        String rest = s.substring(dm.end()).trim();
+        if (!rest.isEmpty() && !ONLY_VOLUME_OR_RANGE.matcher(rest).matches()) {
+          s = rest;
+          continue;
+        }
+      }
+      Matcher sm = LEADING_SPACE_PREFIX.matcher(s);
+      if (sm.find()) {
+        String rest = s.substring(sm.end()).trim();
+        if (!rest.isEmpty() && !ONLY_VOLUME_OR_RANGE.matcher(rest).matches()) {
+          s = rest;
+          continue;
+        }
       }
     } while (!s.equals(before));
     return s;
@@ -785,7 +866,7 @@ final class Order {
     if (raw == null || raw.isEmpty()) return "";
     String cached = CLEAN_CACHE.get(raw);
     if (cached != null) return cached;
-    String pre = stripRawTrailingHashtags(raw, null);
+    String pre = stripRawLeadingPrefixes(stripRawTrailingHashtags(raw, null));
     String s = fastNormalizeSpaces(pre);
     if (s.isEmpty()) return "";
     String before;
@@ -969,9 +1050,9 @@ final class Order {
   static String shelfTitle(String title, boolean hideTags) {
     if (title == null) return "";
     if (!hideTags) return title;
-    String pre = stripRawTrailingHashtags(title, null);
+    String pre = stripRawLeadingPrefixes(stripRawTrailingHashtags(title, null));
     String normalized = fastNormalizeSpaces(pre);
-    String name = withoutLeadingTags(normalized);
+    String name = stripLeadingNoise(withoutLeadingTags(normalized));
     String before;
     do {
       before = name;

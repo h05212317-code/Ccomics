@@ -65,6 +65,12 @@ public final class Main extends Activity {
   FrameLayout frame;
   LinearLayout root;
   TextView scanBanner;
+  View downloadPopupScrim;
+  TextView downloadPopupSummary, downloadPopupTotalSpeed, downloadPopupCancelAll;
+  LinearLayout downloadPopupList;
+  boolean downloadPopupOpen;
+  final Map<String, DownloadRowHolder> downloadRowHolders = new HashMap<>();
+  List<String> downloadPopupOrder = Collections.emptyList();
   LinearLayout readerStatusBar;
   /** 다음·이전 권으로 넘어간 직후 상단에 잠깐 띄우는 안내(예: "다음 권 · 3권"). */
   View volumeHint;
@@ -1693,18 +1699,471 @@ public final class Main extends Activity {
               grp, group, prefs.getBoolean("hideVolumeTags", true), RemoteBooks.downloadedNames(this)));
   }
 
+  static final class DownloadRowHolder {
+    final LinearLayout root;
+    final TextView idx, title, speed, pct, badge, meta;
+    final View cancelBtn, barFill, barEmpty;
+
+    DownloadRowHolder(
+        LinearLayout root,
+        TextView idx,
+        TextView title,
+        TextView speed,
+        TextView pct,
+        TextView badge,
+        TextView meta,
+        View cancelBtn,
+        View barFill,
+        View barEmpty) {
+      this.root = root;
+      this.idx = idx;
+      this.title = title;
+      this.speed = speed;
+      this.pct = pct;
+      this.badge = badge;
+      this.meta = meta;
+      this.cancelBtn = cancelBtn;
+      this.barFill = barFill;
+      this.barEmpty = barEmpty;
+    }
+  }
+
+  String effectiveBannerText() {
+    if (!scanMessage.isEmpty()) return scanMessage;
+    if (arrangeMode) return "배치 모드 · 꾹 눌러 드래그";
+    return "";
+  }
+
+  void styleScanBanner(String text) {
+    if (scanBanner == null) return;
+    if (text == null || text.isEmpty()) {
+      scanBanner.setVisibility(View.GONE);
+      scanBanner.setClickable(false);
+      return;
+    }
+    boolean dlActive = DownloadService.isRunning();
+    String shown = dlActive && !text.endsWith("▾") ? text + " ▾" : text;
+    scanBanner.setText(shown);
+    scanBanner.setClickable(dlActive);
+    GradientDrawable pillBg = new GradientDrawable();
+    int alpha = dlActive ? (dark ? 0x26 : 0x1a) : (dark ? 0x1c : 0x12);
+    pillBg.setColor((accent & 0x00ffffff) | (alpha << 24));
+    pillBg.setCornerRadius(dp(13));
+    if (dlActive) {
+      pillBg.setStroke(dp(1), (accent & 0x00ffffff) | ((dark ? 0x55 : 0x44) << 24));
+    }
+    scanBanner.setBackground(pillBg);
+    scanBanner.setPadding(dp(10), dp(4), dp(dlActive ? 9 : 10), dp(4));
+    scanBanner.setVisibility(View.VISIBLE);
+  }
+
   void updateScanBanner() {
     if (reader != null) {
       updateReaderStatusBanner();
       return;
     }
     hideReaderStatusBanner();
-    if (scanBanner == null) return;
-    if (scanMessage.isEmpty()) {
-      scanBanner.setVisibility(View.GONE);
+    styleScanBanner(effectiveBannerText());
+    if (downloadPopupOpen) refreshDownloadQueuePopup();
+  }
+
+  void toggleDownloadQueuePopup() {
+    if (downloadPopupOpen && downloadPopupScrim != null) {
+      hideDownloadQueuePopup();
     } else {
-      scanBanner.setText(scanMessage);
-      scanBanner.setVisibility(View.VISIBLE);
+      showDownloadQueuePopup();
+    }
+  }
+
+  void hideDownloadQueuePopup() {
+    downloadPopupOpen = false;
+    if (downloadPopupScrim != null && frame != null) {
+      frame.removeView(downloadPopupScrim);
+    }
+    downloadPopupScrim = null;
+    downloadPopupSummary = null;
+    downloadPopupTotalSpeed = null;
+    downloadPopupCancelAll = null;
+    downloadPopupList = null;
+    downloadRowHolders.clear();
+    downloadPopupOrder = Collections.emptyList();
+  }
+
+  void showDownloadQueuePopup() {
+    if (frame == null || reader != null) return;
+    DownloadService.QueueSnapshot snap = DownloadService.snapshot();
+    if (snap == null || snap.items.isEmpty()) {
+      hideDownloadQueuePopup();
+      return;
+    }
+    if (downloadPopupScrim != null) frame.removeView(downloadPopupScrim);
+    downloadRowHolders.clear();
+    downloadPopupOrder = Collections.emptyList();
+    downloadPopupOpen = true;
+
+    int cardBg = dark ? 0xff222623 : 0xffffffff;
+    int cardStroke = dark ? 0xff323834 : 0xffe2e6de;
+    int dividerCol = dark ? 0xff2d332f : 0xffecefe8;
+    int danger = dark ? 0xffff7b7b : 0xffc62828;
+
+    FrameLayout scrim = new FrameLayout(this);
+    scrim.setTag("download_queue_scrim");
+    scrim.setBackgroundColor(dark ? 0x66000000 : 0x44000000);
+    scrim.setClickable(true);
+    scrim.setOnClickListener(v -> hideDownloadQueuePopup());
+
+    LinearLayout card = col();
+    card.setTag("download_queue_card");
+    card.setClickable(true);
+    GradientDrawable cardBgDr = new GradientDrawable();
+    cardBgDr.setColor(cardBg);
+    cardBgDr.setCornerRadius(dp(20));
+    cardBgDr.setStroke(dp(1), cardStroke);
+    card.setBackground(cardBgDr);
+    card.setElevation(dp(16));
+    card.setClipToOutline(true);
+
+    LinearLayout header = col();
+    header.setPadding(dp(18), dp(15), dp(14), dp(12));
+    LinearLayout topRow = row();
+    TextView titleView = label("다운로드 목록", 16, ink, true);
+    weight(topRow, titleView);
+
+    TextView cancelAll = label("전체 취소", 12, danger, true);
+    cancelAll.setPadding(dp(11), dp(6), dp(11), dp(6));
+    GradientDrawable cancelBg = new GradientDrawable();
+    cancelBg.setColor((danger & 0x00ffffff) | ((dark ? 0x28 : 0x18) << 24));
+    cancelBg.setCornerRadius(dp(12));
+    cancelAll.setBackground(cancelBg);
+    cancelAll.setOnClickListener(
+        v -> {
+          if (DownloadService.isRunning()) {
+            dialog()
+                .setTitle("다운로드 전체 취소")
+                .setMessage("진행 중인 다운로드와 대기 목록을 모두 취소할까요?")
+                .setPositiveButton(
+                    "전체 취소",
+                    (d, w) -> {
+                      cancelLoadingBook();
+                      hideDownloadQueuePopup();
+                    })
+                .setNegativeButton("계속 받기", null)
+                .show();
+          } else {
+            hideDownloadQueuePopup();
+          }
+        });
+    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-2, -2);
+    clp.rightMargin = dp(6);
+    topRow.addView(cancelAll, clp);
+
+    TextView closeBtn = label("✕", 15, muted, true);
+    closeBtn.setGravity(Gravity.CENTER);
+    closeBtn.setOnClickListener(v -> hideDownloadQueuePopup());
+    topRow.addView(closeBtn, dp(32), dp(32));
+    header.addView(topRow, -1, -2);
+
+    LinearLayout subRow = row();
+    subRow.setPadding(0, dp(5), dp(4), 0);
+    TextView summary = label("", 12, muted, false);
+    one(summary);
+    weight(subRow, summary);
+    TextView totalSpeed = label("", 13, accent, true);
+    one(totalSpeed);
+    LinearLayout.LayoutParams splp = new LinearLayout.LayoutParams(-2, -2);
+    splp.leftMargin = dp(8);
+    subRow.addView(totalSpeed, splp);
+    header.addView(subRow, -1, -2);
+    card.addView(header, -1, -2);
+
+    View div = new View(this);
+    div.setBackgroundColor(dividerCol);
+    card.addView(div, new LinearLayout.LayoutParams(-1, dp(1)));
+
+    int screenW = getResources().getDisplayMetrics().widthPixels;
+    int screenH = getResources().getDisplayMetrics().heightPixels;
+    int screenWdp = getResources().getConfiguration().screenWidthDp;
+    boolean wide = screenWdp >= 600;
+    int maxListH = Math.max(dp(180), Math.min(dp(420), (int) (screenH * 0.56f)));
+
+    ScrollView scroll =
+        new ScrollView(this) {
+          @Override
+          protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int maxSpec = View.MeasureSpec.makeMeasureSpec(maxListH, View.MeasureSpec.AT_MOST);
+            super.onMeasure(widthMeasureSpec, maxSpec);
+          }
+        };
+    scroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+    LinearLayout listBox = col();
+    listBox.setPadding(0, dp(4), 0, dp(8));
+    scroll.addView(listBox, new FrameLayout.LayoutParams(-1, -2));
+    card.addView(scroll, new LinearLayout.LayoutParams(-1, -2));
+
+    int safeTop = 0;
+    WindowInsetsCompat wi = ViewCompat.getRootWindowInsets(frame);
+    if (wi != null) {
+      Insets safe =
+          Insets.max(
+              wi.getInsets(
+                  WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()),
+              wi.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.systemBars()));
+      safeTop = safe.top;
+    }
+    int cardW = wide ? Math.min(dp(430), screenW - dp(32)) : Math.max(dp(260), screenW - dp(24));
+    FrameLayout.LayoutParams cardLp =
+        new FrameLayout.LayoutParams(
+            cardW, -2, Gravity.TOP | (wide ? Gravity.START : Gravity.CENTER_HORIZONTAL));
+    cardLp.topMargin = safeTop + dp(52);
+    if (wide) cardLp.leftMargin = dp(16);
+    scrim.addView(card, cardLp);
+    frame.addView(scrim, new FrameLayout.LayoutParams(-1, -1));
+
+    downloadPopupScrim = scrim;
+    downloadPopupSummary = summary;
+    downloadPopupTotalSpeed = totalSpeed;
+    downloadPopupCancelAll = cancelAll;
+    downloadPopupList = listBox;
+    refreshDownloadQueuePopup();
+  }
+
+  private DownloadRowHolder createDownloadRow(DownloadService.ItemSnapshot item, boolean addDivider) {
+    int dividerCol = dark ? 0xff2b312d : 0xfff0f2ec;
+    int trackCol = dark ? 0xff2e3430 : 0xffe8ece4;
+    LinearLayout wrap = col();
+    if (addDivider) {
+      View line = new View(this);
+      line.setBackgroundColor(dividerCol);
+      LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(-1, dp(1));
+      llp.leftMargin = dp(16);
+      llp.rightMargin = dp(16);
+      wrap.addView(line, llp);
+    }
+    LinearLayout rowBox = col();
+    rowBox.setPadding(dp(16), dp(11), dp(14), dp(11));
+
+    LinearLayout line1 = row();
+    TextView idx = label("", 11, muted, true);
+    idx.setMinWidth(dp(22));
+    LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(-2, -2);
+    ilp.rightMargin = dp(4);
+    line1.addView(idx, ilp);
+
+    TextView title = label("", 14, ink, true);
+    one(title);
+    weight(line1, title);
+
+    TextView speed = label("", 12, accent, true);
+    one(speed);
+    LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-2, -2);
+    rlp.leftMargin = dp(8);
+    line1.addView(speed, rlp);
+
+    TextView pct = label("", 12, ink, true);
+    one(pct);
+    LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(-2, -2);
+    plp.leftMargin = dp(7);
+    line1.addView(pct, plp);
+
+    TextView badge = label("", 11, muted, true);
+    one(badge);
+    badge.setPadding(dp(8), dp(2), dp(8), dp(2));
+    LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-2, -2);
+    blp.leftMargin = dp(8);
+    line1.addView(badge, blp);
+
+    TextView cancelBtn = label("✕", 12, muted, true);
+    cancelBtn.setGravity(Gravity.CENTER);
+    LinearLayout.LayoutParams xlp = new LinearLayout.LayoutParams(dp(26), dp(26));
+    xlp.leftMargin = dp(4);
+    line1.addView(cancelBtn, xlp);
+    rowBox.addView(line1, -1, -2);
+
+    LinearLayout barTrack = new LinearLayout(this);
+    barTrack.setOrientation(LinearLayout.HORIZONTAL);
+    barTrack.setWeightSum(100f);
+    GradientDrawable trackBg = new GradientDrawable();
+    trackBg.setColor(trackCol);
+    trackBg.setCornerRadius(dp(2));
+    barTrack.setBackground(trackBg);
+    barTrack.setClipToOutline(true);
+    View fill = new View(this);
+    GradientDrawable fillBg = new GradientDrawable();
+    fillBg.setColor(accent);
+    fillBg.setCornerRadius(dp(2));
+    fill.setBackground(fillBg);
+    View empty = new View(this);
+    barTrack.addView(fill, new LinearLayout.LayoutParams(0, -1, 0f));
+    barTrack.addView(empty, new LinearLayout.LayoutParams(0, -1, 100f));
+    LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(-1, dp(4));
+    barLp.topMargin = dp(7);
+    rowBox.addView(barTrack, barLp);
+
+    TextView meta = label("", 11, muted, false);
+    one(meta);
+    meta.setPadding(0, dp(5), 0, 0);
+    rowBox.addView(meta, -1, -2);
+
+    wrap.addView(rowBox, -1, -2);
+    return new DownloadRowHolder(wrap, idx, title, speed, pct, badge, meta, cancelBtn, fill, empty);
+  }
+
+  void refreshDownloadQueuePopup() {
+    if (!downloadPopupOpen || downloadPopupList == null) return;
+    DownloadService.QueueSnapshot snap = DownloadService.snapshot();
+    if (snap == null || snap.items.isEmpty()) {
+      hideDownloadQueuePopup();
+      return;
+    }
+    int danger = dark ? 0xffff7b7b : 0xffc62828;
+    StringBuilder sum = new StringBuilder();
+    if (snap.activeCount > 0) sum.append("받는 중 ").append(snap.activeCount);
+    if (snap.queuedCount > 0) {
+      if (sum.length() > 0) sum.append("  ·  ");
+      sum.append("대기 ").append(snap.queuedCount);
+    }
+    if (snap.doneCount > 0 || sum.length() == 0) {
+      if (sum.length() > 0) sum.append("  ·  ");
+      sum.append("완료 ").append(snap.doneCount);
+    }
+    if (snap.failedCount > 0) sum.append("  ·  실패 ").append(snap.failedCount);
+    downloadPopupSummary.setText(sum.toString());
+
+    if (snap.running && !snap.totalSpeedText.isEmpty()) {
+      downloadPopupTotalSpeed.setText(
+          (snap.activeCount > 1 ? "총 " : "") + snap.totalSpeedText);
+      downloadPopupTotalSpeed.setVisibility(View.VISIBLE);
+    } else if (!snap.running) {
+      downloadPopupTotalSpeed.setText("완료됨");
+      downloadPopupTotalSpeed.setVisibility(View.VISIBLE);
+    } else {
+      downloadPopupTotalSpeed.setVisibility(View.GONE);
+    }
+
+    if (snap.running) {
+      downloadPopupCancelAll.setText("전체 취소");
+      downloadPopupCancelAll.setTextColor(danger);
+      GradientDrawable bg = new GradientDrawable();
+      bg.setColor((danger & 0x00ffffff) | ((dark ? 0x28 : 0x18) << 24));
+      bg.setCornerRadius(dp(12));
+      downloadPopupCancelAll.setBackground(bg);
+    } else {
+      downloadPopupCancelAll.setText("닫기");
+      downloadPopupCancelAll.setTextColor(accent);
+      GradientDrawable bg = new GradientDrawable();
+      bg.setColor((accent & 0x00ffffff) | ((dark ? 0x24 : 0x16) << 24));
+      bg.setCornerRadius(dp(12));
+      downloadPopupCancelAll.setBackground(bg);
+    }
+
+    List<String> keys = new ArrayList<>(snap.items.size());
+    for (DownloadService.ItemSnapshot it : snap.items) keys.add(it.outerUrl);
+    if (!keys.equals(downloadPopupOrder)) {
+      downloadPopupList.removeAllViews();
+      downloadRowHolders.clear();
+      for (int i = 0; i < snap.items.size(); i++) {
+        DownloadService.ItemSnapshot it = snap.items.get(i);
+        DownloadRowHolder h = createDownloadRow(it, i > 0);
+        downloadPopupList.addView(h.root, -1, -2);
+        downloadRowHolders.put(it.outerUrl, h);
+      }
+      downloadPopupOrder = keys;
+    }
+
+    for (int i = 0; i < snap.items.size(); i++) {
+      DownloadService.ItemSnapshot it = snap.items.get(i);
+      DownloadRowHolder h = downloadRowHolders.get(it.outerUrl);
+      if (h == null) continue;
+      h.idx.setText("#" + (i + 1));
+      h.title.setText(it.title.isEmpty() ? "원격 책" : it.title);
+
+      int pctVal = Math.max(0, Math.min(100, it.percent));
+      LinearLayout.LayoutParams flp = (LinearLayout.LayoutParams) h.barFill.getLayoutParams();
+      LinearLayout.LayoutParams elp = (LinearLayout.LayoutParams) h.barEmpty.getLayoutParams();
+      if (flp.weight != pctVal) {
+        flp.weight = pctVal;
+        elp.weight = 100f - pctVal;
+        h.barFill.setLayoutParams(flp);
+        h.barEmpty.setLayoutParams(elp);
+      }
+      GradientDrawable fillDr = new GradientDrawable();
+      fillDr.setCornerRadius(dp(2));
+      if (it.state == DownloadService.STATE_FAILED) fillDr.setColor(danger);
+      else if (it.state == DownloadService.STATE_DONE)
+        fillDr.setColor((accent & 0x00ffffff) | 0x99000000);
+      else fillDr.setColor(accent);
+      h.barFill.setBackground(fillDr);
+
+      if (it.state == DownloadService.STATE_DOWNLOADING) {
+        h.title.setAlpha(1f);
+        h.speed.setText(it.speedText.isEmpty() ? "연결 중" : it.speedText);
+        h.speed.setVisibility(View.VISIBLE);
+        h.pct.setText(pctVal + "%");
+        h.pct.setVisibility(View.VISIBLE);
+        h.badge.setVisibility(View.GONE);
+        h.cancelBtn.setVisibility(View.VISIBLE);
+        final String targetUrl = it.url;
+        h.cancelBtn.setOnClickListener(
+            v -> {
+              DownloadService.cancelItem(Main.this, targetUrl);
+              refreshDownloadQueuePopup();
+            });
+        String sizePart =
+            it.totalBytes > 0
+                ? RemoteBooks.formatSize(it.doneBytes) + " / " + RemoteBooks.formatSize(it.totalBytes)
+                : "파일 정보 확인 중…";
+        h.meta.setText(sizePart + " · 받는 중");
+        h.meta.setTextColor(muted);
+      } else if (it.state == DownloadService.STATE_QUEUED) {
+        h.title.setAlpha(0.92f);
+        h.speed.setVisibility(View.GONE);
+        h.pct.setVisibility(View.GONE);
+        h.badge.setText("대기 중");
+        h.badge.setTextColor(muted);
+        GradientDrawable bbg = new GradientDrawable();
+        bbg.setColor(dark ? 0xff2b312d : 0xffeef1ea);
+        bbg.setCornerRadius(dp(9));
+        h.badge.setBackground(bbg);
+        h.badge.setVisibility(View.VISIBLE);
+        h.cancelBtn.setVisibility(View.VISIBLE);
+        final String targetUrl = it.url;
+        h.cancelBtn.setOnClickListener(
+            v -> {
+              DownloadService.cancelItem(Main.this, targetUrl);
+              refreshDownloadQueuePopup();
+            });
+        h.meta.setText(pctVal > 0 ? "이어받기 대기 · " + pctVal + "%" : "순서 대기 중");
+        h.meta.setTextColor(muted);
+      } else if (it.state == DownloadService.STATE_DONE) {
+        h.title.setAlpha(0.72f);
+        h.speed.setVisibility(View.GONE);
+        h.pct.setVisibility(View.GONE);
+        h.badge.setText("✓ 완료");
+        h.badge.setTextColor(accent);
+        GradientDrawable bbg = new GradientDrawable();
+        bbg.setColor((accent & 0x00ffffff) | ((dark ? 0x28 : 0x1a) << 24));
+        bbg.setCornerRadius(dp(9));
+        h.badge.setBackground(bbg);
+        h.badge.setVisibility(View.VISIBLE);
+        h.cancelBtn.setVisibility(View.GONE);
+        h.meta.setText(
+            (it.totalBytes > 0 ? RemoteBooks.formatSize(it.totalBytes) + " · " : "") + "저장 완료");
+        h.meta.setTextColor(muted);
+      } else {
+        h.title.setAlpha(0.85f);
+        h.speed.setVisibility(View.GONE);
+        h.pct.setVisibility(View.GONE);
+        h.badge.setText("실패");
+        h.badge.setTextColor(danger);
+        GradientDrawable bbg = new GradientDrawable();
+        bbg.setColor((danger & 0x00ffffff) | ((dark ? 0x28 : 0x18) << 24));
+        bbg.setCornerRadius(dp(9));
+        h.badge.setBackground(bbg);
+        h.badge.setVisibility(View.VISIBLE);
+        h.cancelBtn.setVisibility(View.GONE);
+        h.meta.setText(it.errorText.isEmpty() ? "다운로드 실패" : it.errorText);
+        h.meta.setTextColor(danger);
+      }
     }
   }
 
@@ -1827,6 +2286,14 @@ public final class Main extends Activity {
     shelfList = null;
     sectionAdapter = null;
     scanBanner = null;
+    boolean reopenDownloadPopup = downloadPopupOpen;
+    downloadPopupScrim = null;
+    downloadPopupSummary = null;
+    downloadPopupTotalSpeed = null;
+    downloadPopupCancelAll = null;
+    downloadPopupList = null;
+    downloadRowHolders.clear();
+    downloadPopupOrder = Collections.emptyList();
     theme();
     ensureEntries();
     if (!groups.containsKey(selected)) selected = "";
@@ -1880,8 +2347,22 @@ public final class Main extends Activity {
       bar.addView(menuBtn, new LinearLayout.LayoutParams(-2, dp(44)));
       leftLead = menuBtn;
     }
-    View spacer = new View(this);
-    bar.addView(spacer, new LinearLayout.LayoutParams(0, 0, 1));
+    FrameLayout statusSlot = new FrameLayout(this);
+    scanBanner = label("", 12, accent, true);
+    one(scanBanner);
+    scanBanner.setOnClickListener(
+        v -> {
+          if (DownloadService.isRunning() || DownloadService.snapshot() != null) {
+            toggleDownloadQueuePopup();
+          }
+        });
+    FrameLayout.LayoutParams bannerLp =
+        new FrameLayout.LayoutParams(-2, -2, Gravity.START | Gravity.CENTER_VERTICAL);
+    bannerLp.leftMargin = dp(6);
+    bannerLp.rightMargin = dp(6);
+    statusSlot.addView(scanBanner, bannerLp);
+    bar.addView(statusSlot, new LinearLayout.LayoutParams(0, dp(36), 1));
+    styleScanBanner(effectiveBannerText());
     boolean showArrange = showFilters && currentSort() == SORT_CUSTOM;
     leftLead.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED);
     int iconW = showArrange ? 40 : 42;
@@ -1925,6 +2406,7 @@ public final class Main extends Activity {
           List<String> items = new ArrayList<>();
           if (!showSearch) items.add("책 검색");
           if (!showAdd) items.add("책 추가");
+          if (showFilters && groups.size() >= 2) items.add("작품 합치기");
           items.add("서재 설정");
           if (items.size() == 1) {
             settings();
@@ -1941,33 +2423,14 @@ public final class Main extends Activity {
                   case "책 추가":
                     addMenu();
                     break;
+                  case "작품 합치기":
+                    showMultiMergeDialog(null);
+                    break;
                   default:
                     settings();
                 }
               });
         });
-    String bannerText =
-        !scanMessage.isEmpty()
-            ? scanMessage
-            : (arrangeMode
-                ? (groupByRating()
-                    ? "배치 모드 · 작품을 꾹 눌러 같은 별점 내에서 드래그하세요"
-                    : "배치 모드 · 작품을 꾹 눌러 원하는 위치로 드래그하세요")
-                : "");
-    scanBanner = label(bannerText, 13, accent, true);
-    pad(scanBanner, 20, 6);
-    scanBanner.setVisibility(bannerText.isEmpty() ? View.GONE : View.VISIBLE);
-    scanBanner.setOnClickListener(
-        v -> {
-          if (!DownloadService.isRunning()) return;
-          dialog()
-              .setTitle("다운로드 취소")
-              .setMessage("진행 중인 다운로드를 취소할까요?")
-              .setPositiveButton("취소하기", (d, w) -> cancelLoadingBook())
-              .setNegativeButton("계속 받기", null)
-              .show();
-        });
-    root.addView(scanBanner);
     FrameLayout body = new FrameLayout(this);
     root.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
     LinearLayout pane = col();
@@ -1994,6 +2457,8 @@ public final class Main extends Activity {
         || settingsPage == SETTINGS_BOOK_MANAGE
         || settingsPage == SETTINGS_VOLUME_PICKER) {
       showSettingsPage(settingsPage, savedSettingsScroll);
+    } else if (reopenDownloadPopup) {
+      showDownloadQueuePopup();
     }
   }
 
@@ -4107,7 +4572,7 @@ public final class Main extends Activity {
       new DownloadService.ScanListener() {
         public void onScanChanged() {
           handler.removeCallbacks(refresh);
-          handler.postDelayed(refresh, 1200);
+          handler.postDelayed(refresh, 2000);
         }
 
         public void onScanProgress(String bannerText) {
@@ -4167,7 +4632,7 @@ public final class Main extends Activity {
     if (db == null) return;
     maybeRequestNotificationPermission();
     if (!loadingBook) {
-      scanMessage = "책과 표지를 확인하고 있습니다…";
+      scanMessage = "표지 확인 중…";
       updateScanBanner();
     }
     DownloadService.setScanListener(scanListener);
@@ -4346,35 +4811,263 @@ public final class Main extends Activity {
   }
 
   void mergeSeriesDialog(Library.Book b) {
-    List<String> keys = new ArrayList<>(groups.keySet());
-    keys.remove(b.grp);
-    if (keys.isEmpty()) {
+    showMultiMergeDialog(b != null ? b.grp : null);
+  }
+
+  /**
+   * 2개 이상으로 나뉜 작품을 검색·선택해 원하는 하나의 작품으로 합친다.
+   * 합쳐진 책들은 선택한 대표 작품명을 따라 '원피스 1권'처럼 자동 통일된다.
+   */
+  void showMultiMergeDialog(String preselectedGrp) {
+    if (groups.size() < 2) {
       toast("합칠 다른 작품이 없습니다.");
       return;
     }
-    String[] names = new String[keys.size()];
-    for (int k = 0; k < names.length; k++) {
-      String key = keys.get(k);
-      names[k] = seriesDisplayName(key, groups.get(key));
+    ensureEntries();
+    List<String> allKeys = new ArrayList<>(groups.keySet());
+    final String anchorTitle =
+        preselectedGrp != null && groups.containsKey(preselectedGrp)
+            ? Order.seriesKey(seriesDisplayName(preselectedGrp, groups.get(preselectedGrp)))
+            : "";
+    allKeys.sort(
+        (a, b) -> {
+          if (a.equals(preselectedGrp)) return -1;
+          if (b.equals(preselectedGrp)) return 1;
+          if (!anchorTitle.isEmpty()) {
+            String ka = Order.seriesKey(seriesDisplayName(a, groups.get(a)));
+            String kb = Order.seriesKey(seriesDisplayName(b, groups.get(b)));
+            boolean simA = ka.contains(anchorTitle) || anchorTitle.contains(ka);
+            boolean simB = kb.contains(anchorTitle) || anchorTitle.contains(kb);
+            if (simA != simB) return simA ? -1 : 1;
+          }
+          return Order.natural(
+              seriesDisplayName(a, groups.get(a)), seriesDisplayName(b, groups.get(b)));
+        });
+
+    LinkedHashSet<String> checked = new LinkedHashSet<>();
+    if (preselectedGrp != null && groups.containsKey(preselectedGrp)) checked.add(preselectedGrp);
+
+    LinearLayout box = col();
+    pad(box, 16, 10);
+    TextView hint = label("하나로 합칠 작품을 2개 이상 선택하세요.", 12, muted, false);
+    hint.setPadding(dp(2), 0, dp(2), dp(8));
+    box.addView(hint);
+
+    EditText searchEdit = new EditText(this);
+    searchEdit.setSingleLine();
+    searchEdit.setHint("작품명 검색…");
+    searchEdit.setTextSize(14);
+    box.addView(searchEdit, new LinearLayout.LayoutParams(-1, -2));
+
+    TextView countLabel = label("", 12, accent, true);
+    countLabel.setPadding(dp(2), dp(6), dp(2), dp(6));
+    box.addView(countLabel);
+
+    ListView listView = new ListView(this);
+    listView.setDividerHeight(dp(1));
+    List<String> filtered = new ArrayList<>(allKeys);
+    final AlertDialog[] dlgRef = new AlertDialog[1];
+
+    Runnable syncButton =
+        () -> {
+          countLabel.setText(
+              checked.isEmpty()
+                  ? "선택된 작품 없음 (2개 이상 선택)"
+                  : checked.size() + "개 선택됨" + (checked.size() < 2 ? " · 1개 더 선택하세요" : ""));
+          if (dlgRef[0] != null) {
+            Button pos = dlgRef[0].getButton(AlertDialog.BUTTON_POSITIVE);
+            if (pos != null) pos.setEnabled(checked.size() >= 2);
+          }
+        };
+
+    BaseAdapter adapter =
+        new BaseAdapter() {
+          public int getCount() {
+            return filtered.size();
+          }
+
+          public Object getItem(int position) {
+            return filtered.get(position);
+          }
+
+          public long getItemId(int position) {
+            return position;
+          }
+
+          public View getView(int position, View convertView, ViewGroup parent) {
+            LinearLayout itemRow =
+                convertView instanceof LinearLayout ? (LinearLayout) convertView : row();
+            CheckBox cb;
+            ImageView thumb;
+            TextView name;
+            TextView sub;
+            if (itemRow.getChildCount() == 0) {
+              itemRow.setPadding(dp(4), dp(8), dp(6), dp(8));
+              cb = new CheckBox(Main.this);
+              cb.setFocusable(false);
+              cb.setClickable(false);
+              itemRow.addView(cb, -2, -2);
+              thumb = new ImageView(Main.this);
+              thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+              thumb.setBackgroundColor(surface);
+              LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(dp(30), dp(42));
+              tlp.leftMargin = dp(4);
+              tlp.rightMargin = dp(10);
+              itemRow.addView(thumb, tlp);
+              LinearLayout tx = col();
+              name = label("", 14, ink, true);
+              one(name);
+              sub = label("", 12, muted, false);
+              one(sub);
+              tx.addView(name);
+              tx.addView(sub);
+              weight(itemRow, tx);
+              itemRow.setTag(new Object[] {cb, thumb, name, sub});
+            } else {
+              Object[] tag = (Object[]) itemRow.getTag();
+              cb = (CheckBox) tag[0];
+              thumb = (ImageView) tag[1];
+              name = (TextView) tag[2];
+              sub = (TextView) tag[3];
+            }
+            String grpKey = filtered.get(position);
+            List<Library.Book> list = groups.get(grpKey);
+            cb.setChecked(checked.contains(grpKey));
+            name.setText(seriesDisplayName(grpKey, list));
+            int volCount = list == null ? 0 : list.size();
+            sub.setText(volCount + "권");
+            if (list != null && !list.isEmpty()) {
+              SeriesEntry entry = entries.get(grpKey);
+              loadCover(thumb, entry != null && entry.rep != null ? entry.rep : list.get(0));
+            }
+            return itemRow;
+          }
+        };
+    listView.setAdapter(adapter);
+    listView.setOnItemClickListener(
+        (p, v, pos, id) -> {
+          String k = filtered.get(pos);
+          if (!checked.remove(k)) checked.add(k);
+          adapter.notifyDataSetChanged();
+          syncButton.run();
+        });
+    searchEdit.addTextChangedListener(
+        new TextWatcher() {
+          public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+
+          public void onTextChanged(CharSequence s, int a, int b, int c) {
+            String q = s.toString().trim().toLowerCase(Locale.ROOT);
+            filtered.clear();
+            for (String k : allKeys) {
+              String disp = seriesDisplayName(k, groups.get(k)).toLowerCase(Locale.ROOT);
+              if (q.isEmpty() || disp.contains(q)) filtered.add(k);
+            }
+            adapter.notifyDataSetChanged();
+          }
+
+          public void afterTextChanged(Editable s) {}
+        });
+    int listH = Math.min(dp(340), (int) (getResources().getDisplayMetrics().heightPixels * 0.45f));
+    box.addView(listView, new LinearLayout.LayoutParams(-1, listH));
+
+    AlertDialog dlg =
+        dialog()
+            .setTitle("작품 합치기")
+            .setView(box)
+            .setPositiveButton(
+                "합칠 기준 고르기",
+                (d, w) -> {
+                  if (checked.size() < 2) return;
+                  pickMergeDestination(new ArrayList<>(checked));
+                })
+            .setNegativeButton("취소", null)
+            .create();
+    dlgRef[0] = dlg;
+    dlg.setOnShowListener(d -> syncButton.run());
+    syncButton.run();
+    dlg.show();
+  }
+
+  private void pickMergeDestination(List<String> selectedGroups) {
+    List<String> ordered = new ArrayList<>(selectedGroups);
+    ordered.sort(
+        (a, b) -> {
+          int ca = groups.get(a) == null ? 0 : groups.get(a).size();
+          int cb = groups.get(b) == null ? 0 : groups.get(b).size();
+          int d = Integer.compare(cb, ca);
+          return d != 0
+              ? d
+              : Order.natural(
+                  seriesDisplayName(a, groups.get(a)), seriesDisplayName(b, groups.get(b)));
+        });
+    String[] labels = new String[ordered.size()];
+    for (int i = 0; i < ordered.size(); i++) {
+      String k = ordered.get(i);
+      List<Library.Book> list = groups.get(k);
+      int n = list == null ? 0 : list.size();
+      labels[i] = seriesDisplayName(k, list) + " (" + n + "권)";
     }
     choices(
-        "합칠 시리즈",
-        names,
-        k -> {
-          Library.Book dest = groups.get(keys.get(k)).get(0);
-          int mergedRating = Math.max(groupRating(dest.grp), groupRating(b.grp));
-          db.exec("UPDATE books SET manualGroup=1,rating=? WHERE grp=?", mergedRating, dest.grp);
-          db.exec(
-              "UPDATE books SET manualGroup=1,grp=?,series=?,shelf=?,rating=?,rep=0 WHERE grp=?",
-              dest.grp,
-              dest.series,
-              dest.shelf,
-              mergedRating,
-              b.grp);
-          selected = dest.grp;
-          closeSettings();
-          library(true);
+        "어떤 작품으로 합칠까요?",
+        labels,
+        idx -> {
+          String destGrp = ordered.get(idx);
+          int merged = mergeSeriesGroups(ordered, destGrp);
+          if (merged > 0) {
+            String destName = seriesDisplayName(destGrp, groups.get(destGrp));
+            if (settingsPage != SETTINGS_NONE) {
+              selected = destGrp;
+              closeSettings();
+            }
+            library(true);
+            toast("'" + destName + "'(으)로 " + merged + "개 작품을 합쳤습니다.");
+          }
         });
+  }
+
+  /** 선택한 여러 시리즈 그룹을 지정한 대표 그룹(destGrp) 하나로 병합한다. */
+  int mergeSeriesGroups(List<String> sourceGroups, String destGrp) {
+    if (sourceGroups == null || destGrp == null || !groups.containsKey(destGrp)) return 0;
+    List<Library.Book> destBooks = groups.get(destGrp);
+    if (destBooks == null || destBooks.isEmpty()) return 0;
+    String destDisplay = seriesDisplayName(destGrp, destBooks);
+    String destSeries =
+        destDisplay != null && !destDisplay.trim().isEmpty()
+            ? destDisplay.trim()
+            : destBooks.get(0).series;
+    String destShelf = destBooks.get(0).shelf == null ? "" : destBooks.get(0).shelf;
+    int mergedRating = groupRating(destGrp);
+    List<String> others = new ArrayList<>();
+    for (String g : sourceGroups) {
+      if (g != null && !g.equals(destGrp) && groups.containsKey(g)) {
+        others.add(g);
+        mergedRating = Math.max(mergedRating, groupRating(g));
+      }
+    }
+    if (others.isEmpty()) return 0;
+    android.database.sqlite.SQLiteDatabase sql = db.getWritableDatabase();
+    sql.beginTransactionNonExclusive();
+    try {
+      db.exec(
+          "UPDATE books SET manualGroup=1,series=?,rating=? WHERE grp=?",
+          destSeries,
+          mergedRating,
+          destGrp);
+      for (String fromGrp : others) {
+        db.exec(
+            "UPDATE books SET manualGroup=1,grp=?,series=?,comicSeries='',shelf=CASE WHEN ?!='' THEN ? ELSE shelf END,rating=?,rep=0 WHERE grp=?",
+            destGrp,
+            destSeries,
+            destShelf,
+            destShelf,
+            mergedRating,
+            fromGrp);
+      }
+      sql.setTransactionSuccessful();
+    } finally {
+      sql.endTransaction();
+    }
+    return others.size();
   }
 
   void splitVolumeFromSeries(Library.Book b) {
@@ -4510,6 +5203,7 @@ public final class Main extends Activity {
               () -> {
                 if (isDestroyed() || !DownloadService.isCurrentSession(sessionId)) return;
                 activeDownloadSession = sessionId;
+                if (downloadPopupOpen) refreshDownloadQueuePopup();
                 if (reader == null) refreshRemoteEntries();
                 if (openNow && bookId > 0 && db != null) {
                   Library.Book target = db.get(bookId);
@@ -4557,7 +5251,7 @@ public final class Main extends Activity {
                 activeDownloadSession = 0;
                 loadingBook = false;
                 getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                scanMessage = scanning.isEmpty() ? "" : "책과 표지를 확인하고 있습니다…";
+                scanMessage = scanning.isEmpty() ? "" : "표지 확인 중…";
                 updateScanBanner();
                 if (reader == null) refreshRemoteEntries();
                 if (e instanceof InterruptedIOException) return;
@@ -4581,7 +5275,7 @@ public final class Main extends Activity {
                 activeDownloadSession = 0;
                 loadingBook = false;
                 getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                scanMessage = scanning.isEmpty() ? "" : "책과 표지를 확인하고 있습니다…";
+                scanMessage = scanning.isEmpty() ? "" : "표지 확인 중…";
                 updateScanBanner();
               });
         }
@@ -4598,7 +5292,7 @@ public final class Main extends Activity {
     loadingBook = false;
     abortActiveDownload();
     getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-    scanMessage = scanning.isEmpty() ? "" : "책과 표지를 확인하고 있습니다…";
+    scanMessage = scanning.isEmpty() ? "" : "표지 확인 중…";
     updateScanBanner();
   }
 
@@ -4640,7 +5334,7 @@ public final class Main extends Activity {
                     if (isDestroyed()) return;
                     if (!DownloadService.isRunning()) {
                       loadingBook = false;
-                      scanMessage = scanning.isEmpty() ? "" : "책과 표지를 확인하고 있습니다…";
+                      scanMessage = scanning.isEmpty() ? "" : "표지 확인 중…";
                       updateScanBanner();
                     }
                     toast("이미 모두 휴대폰 보관함에 있습니다.");
@@ -4672,7 +5366,7 @@ public final class Main extends Activity {
                     }
                   } else {
                     loadingBook = false;
-                    scanMessage = scanning.isEmpty() ? "" : "책과 표지를 확인하고 있습니다…";
+                    scanMessage = scanning.isEmpty() ? "" : "표지 확인 중…";
                     updateScanBanner();
                     toast("이미 모두 휴대폰 보관함에 있습니다.");
                   }
@@ -4684,7 +5378,7 @@ public final class Main extends Activity {
                   if (!DownloadService.isRunning()) {
                     loadingBook = false;
                     getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                    scanMessage = scanning.isEmpty() ? "" : "책과 표지를 확인하고 있습니다…";
+                    scanMessage = scanning.isEmpty() ? "" : "표지 확인 중…";
                     updateScanBanner();
                   }
                   alert("미리 받기 실패", Library.reason(e));
@@ -4734,7 +5428,7 @@ public final class Main extends Activity {
                     if (!DownloadService.isRunning()) {
                       loadingBook = false;
                       getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                      scanMessage = scanning.isEmpty() ? "" : "책과 표지를 확인하고 있습니다…";
+                      scanMessage = scanning.isEmpty() ? "" : "표지 확인 중…";
                       updateScanBanner();
                     }
                     alert("책을 열 수 없습니다", Library.reason(e));
@@ -5902,6 +6596,10 @@ public final class Main extends Activity {
   }
 
   public void onBackPressed() {
+    if (downloadPopupOpen && downloadPopupScrim != null) {
+      hideDownloadQueuePopup();
+      return;
+    }
     if (touchZoneOverlay != null) {
       closeTouchZoneEditor();
       return;

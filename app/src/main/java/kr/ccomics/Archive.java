@@ -880,6 +880,7 @@ final class Archive implements Closeable {
       if (o.outWidth < 1 || o.outHeight < 1) throw new IOException("손상되었거나 지원하지 않는 이미지입니다.");
       recordMeta(i, e, o.outWidth, o.outHeight, o.outMimeType);
       o.inSampleSize = computeSampleSize(o.outWidth, o.outHeight, width, height);
+      o.inPreferredConfig = Bitmap.Config.RGB_565;
       o.inJustDecodeBounds = false;
       Bitmap b = BitmapFactory.decodeByteArray(raw, 0, raw.length, o);
       if (b == null) throw new IOException("이미지를 열 수 없습니다.");
