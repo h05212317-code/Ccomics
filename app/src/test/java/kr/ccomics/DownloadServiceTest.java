@@ -298,4 +298,119 @@ public class DownloadServiceTest {
       s.shutdown();
     }
   }
+
+  @Test
+  public void pikpakBatchDownloadsMultipleBooksConcurrentlyWithFullConnections() throws Exception {
+    assertEquals(
+        DownloadService.PIKPAK_CONCURRENT_BOOKS,
+        DownloadService.maxConcurrentFor(
+            new DownloadService.Target(1L, "https://dav.pikpak.ai/Comics/a.zip", "a", "")));
+    assertEquals(
+        1,
+        DownloadService.maxConcurrentFor(
+            new DownloadService.Target(2L, "https://pc.ts.net/ccomics/a.zip", "a", "")));
+
+    byte[][] payloads = new byte[4][];
+    for (int i = 0; i < payloads.length; i++) {
+      payloads[i] = new byte[4_200_000];
+      new Random(90 + i).nextBytes(payloads[i]);
+    }
+    java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>
+        inFlightPerBook = new java.util.concurrent.ConcurrentHashMap<>();
+    Set<String> seenBooks = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    CountDownLatch threeBooksEntered = new CountDownLatch(3);
+    java.util.concurrent.atomic.AtomicInteger peakBooks = new java.util.concurrent.atomic.AtomicInteger();
+    java.util.concurrent.atomic.AtomicInteger activeReqs = new java.util.concurrent.atomic.AtomicInteger();
+    java.util.concurrent.atomic.AtomicInteger peakReqs = new java.util.concurrent.atomic.AtomicInteger();
+    java.util.concurrent.atomic.AtomicReference<String> multiBanner =
+        new java.util.concurrent.atomic.AtomicReference<>("");
+
+    MockWebServer s = new MockWebServer();
+    s.setDispatcher(
+        new Dispatcher() {
+          public MockResponse dispatch(RecordedRequest r) {
+            String path = r.getPath();
+            int idx = path.contains("v0") ? 0 : path.contains("v1") ? 1 : path.contains("v2") ? 2 : 3;
+            String key = "v" + idx;
+            boolean isProbe = "bytes=0-0".equals(r.getHeader("Range"));
+            int curReqs = activeReqs.incrementAndGet();
+            peakReqs.accumulateAndGet(curReqs, Math::max);
+            if (!isProbe) {
+              inFlightPerBook
+                  .computeIfAbsent(key, k -> new java.util.concurrent.atomic.AtomicInteger())
+                  .incrementAndGet();
+              if (seenBooks.add(key)) threeBooksEntered.countDown();
+              try {
+                threeBooksEntered.await(2, TimeUnit.SECONDS);
+              } catch (InterruptedException ignored) {
+              }
+              int activeBooksNow = 0;
+              for (java.util.concurrent.atomic.AtomicInteger c : inFlightPerBook.values()) {
+                if (c.get() > 0) activeBooksNow++;
+              }
+              peakBooks.accumulateAndGet(activeBooksNow, Math::max);
+              peakReqs.accumulateAndGet(activeReqs.get(), Math::max);
+            }
+            try {
+              return RemoteBooksTest.range(payloads[idx], r, 128_000);
+            } finally {
+              if (!isProbe) {
+                java.util.concurrent.atomic.AtomicInteger c = inFlightPerBook.get(key);
+                if (c != null) c.decrementAndGet();
+              }
+              activeReqs.decrementAndGet();
+            }
+          }
+        });
+    s.start();
+    Context ctx = RuntimeEnvironment.getApplication();
+    RemoteBooks.clear(ctx);
+    DownloadService.testConcurrentOverride = 3;
+    DownloadService.setListener(
+        new DownloadService.Listener() {
+          public void onDownloadProgress(int sessionId, String bannerText) {
+            if (bannerText != null && bannerText.contains("권 동시")) {
+              multiBanner.compareAndSet("", bannerText);
+            }
+          }
+
+          public void onDownloadBookSaved(int sessionId, long bookId, boolean openNow) {}
+
+          public void onDownloadFinished(int sessionId, long openBookId, int completedCount, boolean batch) {}
+
+          public void onDownloadFailed(int sessionId, Exception error, boolean batch) {}
+
+          public void onDownloadCancelled(int sessionId) {}
+        });
+    List<DownloadService.Target> targets = new ArrayList<>();
+    for (int i = 0; i < payloads.length; i++) {
+      targets.add(
+          new DownloadService.Target(
+              200L + i, s.url("/pikpak/v" + i + ".zip").toString(), "병렬 " + (i + 1) + "권", ""));
+    }
+    try {
+      DownloadService.EnqueueResult res = DownloadService.enqueueBatch(ctx, targets);
+      assertEquals(4, res.addedCount);
+      long deadline = System.currentTimeMillis() + 25_000;
+      while (DownloadService.isRunning() && System.currentTimeMillis() < deadline) {
+        Thread.sleep(40);
+      }
+      assertFalse(DownloadService.isRunning());
+      for (int i = 0; i < payloads.length; i++) {
+        String u = targets.get(i).url;
+        assertTrue("volume " + i + " should be saved", RemoteBooks.has(ctx, u));
+        assertArrayEquals(
+            payloads[i], java.nio.file.Files.readAllBytes(RemoteBooks.file(ctx, u).toPath()));
+      }
+      assertTrue("expected 3 concurrent books, peak=" + peakBooks.get(), peakBooks.get() >= 3);
+      assertTrue("expected full parallel connections across books, peakReqs=" + peakReqs.get(), peakReqs.get() >= 6);
+      assertTrue("expected multi-book banner text, got: " + multiBanner.get(), multiBanner.get().contains("권 동시"));
+    } finally {
+      DownloadService.testConcurrentOverride = 0;
+      DownloadService.setListener(null);
+      DownloadService.cancelActive(ctx);
+      RemoteBooks.clear(ctx);
+      s.shutdown();
+    }
+  }
 }

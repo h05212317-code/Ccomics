@@ -45,21 +45,22 @@ final class RemoteBooks {
 
   static {
     Dispatcher d = new Dispatcher();
-    d.setMaxRequests(32);
-    d.setMaxRequestsPerHost(12);
+    d.setMaxRequests(64);
+    d.setMaxRequestsPerHost(32);
     // HTTP/2는 연결 하나에 몰아 보내 속도가 1개 연결 수준에 머문다. 연결을 여러 개 쓰도록 HTTP/1.1로 고정한다.
+    // PikPak 다권 병렬 다운로드(최대 3권 × 8연결 = 24연결)가 서로 스레드·연결을 나눠 쓰지 않도록 여유 있게 잡는다.
     CLIENT =
         WebDav.CLIENT
             .newBuilder()
             .protocols(Collections.singletonList(Protocol.HTTP_1_1))
             .dispatcher(d)
-            .connectionPool(new ConnectionPool(16, 5, TimeUnit.MINUTES))
+            .connectionPool(new ConnectionPool(32, 5, TimeUnit.MINUTES))
             .readTimeout(18, TimeUnit.SECONDS)
             .build();
     DOWNLOAD_POOL =
         new ThreadPoolExecutor(
-            8,
-            8,
+            32,
+            32,
             30L,
             TimeUnit.SECONDS,
             new LinkedBlockingQueue<>(),

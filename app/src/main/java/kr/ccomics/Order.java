@@ -464,6 +464,7 @@ final class Order {
     rawStem = stripRawTrailingHashtags(rawStem, distinctHolder);
     String name = fastNormalizeSpaces(rawStem);
     if (name.isEmpty()) return new Volume("", -1);
+    name = stripCopySuffix(name);
     String working = VOLUME_COMPLETE_GLUED.matcher(name).replaceAll("$1$2");
     working = BARE_VOLUME_COMPLETE_GLUED.matcher(working).replaceAll("$1");
     String distinctTag = distinctHolder[0];
@@ -474,6 +475,7 @@ final class Order {
     // 1. 뒤쪽 노이즈 태그·해시태그·날짜·괄호 및 범위 표기 분리 (외전 같은 구별 괄호는 보존)
     do {
       before = clean;
+      clean = stripCopySuffix(clean);
       clean = TAGS.matcher(clean).replaceFirst("").trim();
       if (clean.indexOf('#') > 0) {
         Matcher hm = TRAILING_HASHTAG.matcher(clean);
@@ -679,6 +681,29 @@ final class Order {
   private static String normalizeUnit(String u) {
     if (u == null) return "권";
     return "화".equals(u) ? "화" : "권";
+  }
+
+  /** 브라우저·탐색기가 같은 이름 파일을 더 받을 때 붙이는 끝의 " (1)" " (2)" 복사본 표시. */
+  private static final Pattern COPY_SUFFIX = Pattern.compile("\\s*\\(\\s*\\d{1,2}\\s*\\)$");
+
+  /** 13권·Vol.3·Ch.5·제3·第3·상권처럼 권·화 번호가 따로 적힌 표기. */
+  private static final Pattern EXPLICIT_VOLUME_MARK =
+      Pattern.compile(
+          "(?iu)(?:(?<!\\d)\\d{1,4}(?:\\.\\d+)?\\s*(?:권|화|편|회(?!차)|巻)|(?<![A-Za-z])(?:vol(?:ume)?|ch(?:apter)?|ep(?:isode)?|no)\\.?\\s*\\d|(?:제|第)\\s*\\d|(?:^|[\\s.\\-_])#\\s*\\d|(?:^|[\\s.\\-_])[상중하上中下]\\s*[권편巻])");
+
+  /**
+   * '일본삼국 3권 [공금] (2)', '카케구루이 트윈 13권 (1)'처럼 권 번호가 이미 따로 있는 이름 끝의 (숫자)는
+   * 복사본 표시이므로 떼어 낸다. '작품 (3)'처럼 다른 권 표기가 없으면 (3)을 권 번호로 두기 위해 그대로 둔다.
+   */
+  static String stripCopySuffix(String name) {
+    String cur = name;
+    while (true) {
+      Matcher m = COPY_SUFFIX.matcher(cur);
+      if (!m.find() || m.start() == 0) return cur;
+      String left = cur.substring(0, m.start()).trim();
+      if (left.isEmpty() || !EXPLICIT_VOLUME_MARK.matcher(left).find()) return cur;
+      cur = left;
+    }
   }
 
   private static String normalizePart(String p) {
@@ -950,6 +975,7 @@ final class Order {
     String before;
     do {
       before = name;
+      name = stripCopySuffix(name);
       name = stripTrailing(name, true);
       if (name.indexOf('#') > 0) {
         Matcher hm = TRAILING_HASHTAG.matcher(name);

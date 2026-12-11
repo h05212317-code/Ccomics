@@ -353,6 +353,80 @@ public class WebDavTest {
     }
   }
 
+  /** PikPak이 많은 책을 한꺼번에 확인할 때 일부 요청이 끊기거나 500을 줘도 한 번 갱신으로 모두 끝나야 한다. */
+  @Test
+  public void flakyRangeRequestsAreRetriedWithinOneScan() throws Exception {
+    android.graphics.Bitmap bmp =
+        android.graphics.Bitmap.createBitmap(16, 24, android.graphics.Bitmap.Config.ARGB_8888);
+    ByteArrayOutputStream png = new ByteArrayOutputStream();
+    bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, png);
+    bmp.recycle();
+    ByteArrayOutputStream sink = new ByteArrayOutputStream();
+    try (ZipArchiveOutputStream zos = new ZipArchiveOutputStream(sink)) {
+      BundleTest.put(zos, "001.png", png.toByteArray(), true);
+      BundleTest.put(zos, "002.png", png.toByteArray(), true);
+    }
+    byte[] zipBytes = sink.toByteArray();
+    String auth = WebDav.auth("pik", "pw");
+    int books = 12;
+    java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger> hits =
+        new java.util.concurrent.ConcurrentHashMap<>();
+    MockWebServer s = new MockWebServer();
+    s.setDispatcher(
+        new Dispatcher() {
+          public MockResponse dispatch(RecordedRequest r) {
+            if (!auth.equals(r.getHeader("Authorization")))
+              return new MockResponse().setResponseCode(401);
+            String path = r.getPath();
+            if ("PROPFIND".equals(r.getMethod())) {
+              StringBuilder xml =
+                  new StringBuilder(
+                      "<D:response><D:href>/root/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>");
+              for (int i = 1; i <= books; i++)
+                xml.append("<D:response><D:href>/root/series%20")
+                    .append(i)
+                    .append("%EA%B6%8C.zip</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>")
+                    .append(zipBytes.length)
+                    .append("</D:getcontentlength></D:prop></D:propstat></D:response>");
+              return new MockResponse()
+                  .setResponseCode(207)
+                  .setBody("<?xml version=\"1.0\"?><D:multistatus xmlns:D=\"DAV:\">" + xml + "</D:multistatus>");
+            }
+            int n = hits.computeIfAbsent(path, k -> new java.util.concurrent.atomic.AtomicInteger()).incrementAndGet();
+            // 홀수 권은 처음 두 번 실패(끊김·500)한다.
+            boolean odd = path.matches(".*[13579]%EA%B6%8C\\.zip$");
+            if (odd && n == 1) return new MockResponse().setResponseCode(502);
+            if (odd && n == 2) return new MockResponse().setResponseCode(500);
+            Matcher m = Pattern.compile("bytes=([0-9]+)-([0-9]+)").matcher(r.getHeader("Range"));
+            if (!m.matches()) return new MockResponse().setResponseCode(400);
+            long start = Long.parseLong(m.group(1));
+            long end = Math.min(zipBytes.length - 1, Long.parseLong(m.group(2)));
+            return new MockResponse()
+                .setResponseCode(206)
+                .setHeader("Content-Range", "bytes " + start + "-" + end + "/" + zipBytes.length)
+                .setBody(new Buffer().write(Arrays.copyOfRange(zipBytes, (int) start, (int) end + 1)));
+          }
+        });
+    s.start();
+    Context ctx = RuntimeEnvironment.getApplication();
+    WebDav.Cache.clear(ctx);
+    try (Library lib = new Library(ctx)) {
+      String root = s.url("/root/").toString();
+      lib.exec("INSERT INTO sources(id,url,user,secret) VALUES(1,?,'pik','')", root);
+      lib.httpAuths.put(1L, auth);
+      lib.scan(1L, () -> {});
+      List<Library.Book> list = lib.books();
+      assertEquals(books, list.size());
+      for (Library.Book b : list) {
+        assertEquals(b.title + " error=" + b.error, "", b.error);
+        assertEquals(2, b.pages);
+        assertTrue(lib.coverFile(b.id).isFile());
+      }
+    } finally {
+      s.shutdown();
+    }
+  }
+
   @Test
   public void scanAutoDeletesReplacedOrRemovedRemoteCacheFiles() throws Exception {
     android.graphics.Bitmap bmp =

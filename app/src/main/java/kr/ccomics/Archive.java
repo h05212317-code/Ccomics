@@ -726,6 +726,7 @@ final class Archive implements Closeable {
     while (end >= 0
         && (tail.getInt(end) != 0x06054b50
             || end + 22 + (tail.getShort(end + 20) & 65535) != tailSize)) end--;
+    if (end < 0) end = paddedEnd(channel, tail, length, tailSize);
     if (end < 0) throw new IOException("ZIP 끝 정보를 찾을 수 없습니다. 파일이 손상되었는지 확인하세요.");
     if (tail.getShort(end + 4) != 0 || tail.getShort(end + 6) != 0)
       throw new IOException("분할 압축 ZIP은 지원하지 않습니다.");
@@ -747,6 +748,27 @@ final class Archive implements Closeable {
       throw new IOException("ZIP 디렉터리 크기나 항목 수가 허용 범위를 벗어났습니다.");
     channel.position(0);
     return new long[] {cdOffset, bytes};
+  }
+
+  /**
+   * 끝 목차(EOCD) 뒤에 0 채움 같은 군더더기 바이트가 붙은 ZIP(예: 리디 추출본 끝 128바이트 0)을 찾는다. 목차 위치·크기가
+   * 끝 목차 바로 앞에서 끝나고 목차 첫 항목 서명이 맞을 때만 인정해 우연히 같은 바이트가 있는 경우를 거른다. 못 찾으면 -1.
+   */
+  private static int paddedEnd(SeekableByteChannel channel, ByteBuffer tail, long length, int tailSize)
+      throws IOException {
+    for (int end = tailSize - 22; end >= 0; end--) {
+      if (tail.getInt(end) != 0x06054b50) continue;
+      if (end + 22 + (tail.getShort(end + 20) & 65535) > tailSize) continue;
+      long bytes = tail.getInt(end + 12) & 0xffffffffL;
+      long cdOffset = tail.getInt(end + 16) & 0xffffffffL;
+      long endOffset = length - tailSize + end;
+      if (cdOffset == 0xffffffffL || bytes == 0xffffffffL) return end; // ZIP64는 뒤에서 따로 검사한다.
+      if (cdOffset + bytes != endOffset) continue;
+      if (bytes == 0) return end;
+      if (bytes < 46) continue;
+      if (readRange(channel, cdOffset, 4).getInt(0) == 0x02014b50) return end;
+    }
+    return -1;
   }
 
   String name(int i) {

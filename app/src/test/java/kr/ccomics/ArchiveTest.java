@@ -27,6 +27,30 @@ public class ArchiveTest {
     }
   }
 
+  /** 리디 추출본처럼 끝 목차 뒤에 0이 128바이트 붙은 ZIP도 열려야 한다(고블린 슬레이어 15권 사례). */
+  @Test
+  public void opensZipWithZeroPaddingAfterEndRecord() throws Exception {
+    ByteArrayOutputStream sink = new ByteArrayOutputStream();
+    try (ZipArchiveOutputStream zip = new ZipArchiveOutputStream(sink)) {
+      for (String n : new String[] {"__ridi__0.jpg", "__ridi__1.jpg", "!000.jpg"}) {
+        BundleTest.put(zip, n, new byte[] {1, 2, 3, 4}, true);
+      }
+    }
+    byte[] raw = sink.toByteArray();
+    byte[] padded = Arrays.copyOf(raw, raw.length + 128);
+    try (SeekableInMemoryByteChannel ch = new SeekableInMemoryByteChannel(padded);
+        ZipFile zf = Archive.zipFile(ch)) {
+      assertNotNull(zf.getEntry("!000.jpg"));
+      assertNotNull(zf.getEntry("__ridi__1.jpg"));
+    }
+    // 끝에 붙은 것이 0이 아닌 쓰레기라도 목차 위치가 맞으면 연다.
+    byte[] junk = Arrays.copyOf(raw, raw.length + 40);
+    Arrays.fill(junk, raw.length, junk.length, (byte) 7);
+    try (SeekableInMemoryByteChannel ch = new SeekableInMemoryByteChannel(junk)) {
+      Archive.validateDirectory(ch);
+    }
+  }
+
   @Test(expected = IOException.class)
   public void rejectsTruncatedZip() throws Exception {
     Archive.validateDirectory(new SeekableInMemoryByteChannel(new byte[] {80, 75, 3, 4, 0}));

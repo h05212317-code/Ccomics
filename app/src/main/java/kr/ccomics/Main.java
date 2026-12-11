@@ -2488,6 +2488,7 @@ public final class Main extends Activity {
     int cols = 3;
     int tileWidthPx;
     int coverHeightPx;
+    int fitCoverHeightPx;
     long draggedBookId = -1;
 
     StarSectionAdapter(
@@ -2504,6 +2505,7 @@ public final class Main extends Activity {
       this.widthDp = newWidthDp;
       int oldCols = cols;
       int oldCoverH = coverHeightPx;
+      fitCoverHeightPx = 0;
       rebuild();
       if (cols != oldCols || Math.abs(coverHeightPx - oldCoverH) >= 2) {
         notifyDataSetChanged();
@@ -2513,8 +2515,60 @@ public final class Main extends Activity {
     void setAvailableWidth(int newAvailablePx) {
       if (newAvailablePx <= 0 || this.availablePx == newAvailablePx) return;
       this.availablePx = newAvailablePx;
+      fitCoverHeightPx = 0;
       rebuild();
       notifyDataSetChanged();
+    }
+
+    int effectiveCoverHeightPx() {
+      return fitCoverHeightPx > 0 && fitCoverHeightPx < coverHeightPx ? fitCoverHeightPx : coverHeightPx;
+    }
+
+    int effectiveSidePaddingPx() {
+      int h = effectiveCoverHeightPx();
+      if (h >= coverHeightPx) return 0;
+      return Math.max(0, (tileWidthPx - (int) (h / 1.42f)) / 2);
+    }
+
+    void fitTwoRows(ListView listView) {
+      if (listView.getWidth() <= 0 || listView.getHeight() <= 0) return;
+      int bookRows = 0;
+      int headerRows = 0;
+      for (SectionRow r : rows) {
+        if (r.header) headerRows++;
+        else bookRows++;
+      }
+      int target = 0;
+      if (bookRows > 0 && bookRows <= 2 && sections.size() <= 1) {
+        int headerH = 0;
+        int maxExtraH = 0;
+        for (int i = 0; i < listView.getChildCount(); i++) {
+          View child = listView.getChildAt(i);
+          if (Integer.valueOf(0).equals(child.getTag())) {
+            headerH += child.getHeight();
+          } else if (child.getTag() instanceof TileHolder[]) {
+            TileHolder[] hs = (TileHolder[]) child.getTag();
+            for (TileHolder h : hs) {
+              if (h != null && h.item != null && h.img.getHeight() > 0) {
+                maxExtraH = Math.max(maxExtraH, child.getHeight() - h.img.getHeight());
+              }
+            }
+          }
+        }
+        if (maxExtraH <= 0 || (headerRows > 0 && headerH <= 0)) return;
+        int avail = listView.getHeight() - listView.getPaddingTop() - listView.getPaddingBottom() - headerH;
+        int need = bookRows * (coverHeightPx + maxExtraH);
+        if (need > avail && avail > 0) {
+          int fit = avail / bookRows - maxExtraH;
+          target = Math.max(dp(80), Math.min(coverHeightPx, fit));
+          if (target >= coverHeightPx) target = 0;
+        }
+      }
+      if (target != fitCoverHeightPx) {
+        fitCoverHeightPx = target;
+        notifyDataSetChanged();
+        if (bookRows <= 2 && sections.size() <= 1) listView.setSelectionFromTop(0, 0);
+      }
     }
 
     void rebuild() {
@@ -2668,9 +2722,12 @@ public final class Main extends Activity {
           if (h.root.getVisibility() != View.VISIBLE) h.root.setVisibility(View.VISIBLE);
           h.root.setClickable(!arrangeMode);
           h.root.setLongClickable(!arrangeMode);
+          int coverH = effectiveCoverHeightPx();
+          int side = effectiveSidePaddingPx();
+          if (h.root.getPaddingLeft() != side) h.root.setPadding(side, 0, side, 0);
           ViewGroup.LayoutParams lp = h.img.getLayoutParams();
-          if (lp.height != coverHeightPx) {
-            lp.height = coverHeightPx;
+          if (lp.height != coverH) {
+            lp.height = coverH;
             h.img.setLayoutParams(lp);
           }
           loadCover(h.img, item.book);
@@ -3184,17 +3241,19 @@ public final class Main extends Activity {
     }
     final ListView listView = shelfList;
     final StarSectionAdapter adapter = sectionAdapter;
+    final android.os.Handler mainHandler = new android.os.Handler(android.os.Looper.getMainLooper());
     listView.addOnLayoutChangeListener(
         (v, left, top, right, bottom, ol, ot, or, ob) -> {
           int w = right - left;
           if (w > 0 && w != or - ol) adapter.setAvailableWidth(w);
+          mainHandler.post(() -> adapter.fitTwoRows(listView));
         });
     pane.addView(listView, -1, -1);
     listView.setSelectionFromTop(gridIndex, gridOffset);
   }
 
   int gridTileWidth(GridView g) {
-    int desired = dp(coverWidthDp());
+    int desired = g.getRequestedColumnWidth() > 0 ? g.getRequestedColumnWidth() : dp(coverWidthDp());
     int width = g.getWidth() - g.getPaddingLeft() - g.getPaddingRight();
     if (width <= 0) return g.getColumnWidth() > 0 ? g.getColumnWidth() : desired;
     int spacing = dp(14);
@@ -3202,7 +3261,47 @@ public final class Main extends Activity {
     return Math.max(dp(60), (width - spacing * (cols - 1)) / cols);
   }
 
+  /**
+   * 책이 두 줄 이하인데 화면 높이를 조금 넘어 스크롤이 생기면, 표지 높이를 필요한 만큼만 줄여 두 줄이 딱 들어가게 한다. 세 줄
+   * 이상은 원래 크기로 두고 스크롤한다. 계산값이 바뀔 때만 다시 그린다.
+   */
+  void fitTwoRows(GridView g, int count, BaseAdapter adapter, int[] fitCoverH) {
+    if (g.getWidth() <= 0 || g.getHeight() <= 0 || count == 0) return;
+    int cols = g.getNumColumns();
+    if (cols <= 0) return;
+    int rows = (count + cols - 1) / cols;
+    int target = 0;
+    if (rows <= 2) {
+      int maxTextH = 0;
+      for (int i = 0; i < g.getChildCount(); i++) {
+        View child = g.getChildAt(i);
+        if (child != null && child.getTag() instanceof TileHolder) {
+          TileHolder h = (TileHolder) child.getTag();
+          if (h.img.getHeight() > 0) {
+            maxTextH = Math.max(maxTextH, child.getHeight() - h.img.getHeight());
+          }
+        }
+      }
+      if (maxTextH <= 0) return;
+      int natural = (int) (gridTileWidth(g) * 1.42f);
+      int avail = g.getHeight() - g.getPaddingTop() - g.getPaddingBottom();
+      int spacing = g.getVerticalSpacing();
+      int need = rows * (natural + maxTextH) + (rows - 1) * spacing;
+      if (need > avail && avail > 0) {
+        int fit = (avail - (rows - 1) * spacing) / rows - maxTextH;
+        target = Math.max(dp(80), Math.min(natural, fit));
+        if (target >= natural) target = 0;
+      }
+    }
+    if (target != fitCoverH[0]) {
+      fitCoverH[0] = target;
+      adapter.notifyDataSetChanged();
+      if (rows <= 2) g.setSelectionFromTop(0, 0);
+    }
+  }
+
   void coverGrid(LinearLayout pane, List<CoverItem> list, boolean volumes) {
+    final int[] fitCoverH = {0};
     grid = new GridView(this);
     grid.setTag(volumes);
     grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
@@ -3250,7 +3349,15 @@ public final class Main extends Activity {
               tile.setTag(h);
             }
             CoverItem item = list.get(pos);
-            int coverH = (int) (gridTileWidth(g) * 1.42f);
+            int tileW = gridTileWidth(g);
+            int coverH = (int) (tileW * 1.42f);
+            int side = 0;
+            if (fitCoverH[0] > 0 && fitCoverH[0] < coverH) {
+              // 두 줄이 한 화면에 다 들어가도록 표지를 같은 비율로 줄이고 칸 가운데에 둔다.
+              coverH = fitCoverH[0];
+              side = Math.max(0, (tileW - (int) (coverH / 1.42f)) / 2);
+            }
+            if (h.root.getPaddingLeft() != side) h.root.setPadding(side, 0, side, 0);
             ViewGroup.LayoutParams lp = h.img.getLayoutParams();
             if (lp.height != coverH) {
               lp.height = coverH;
@@ -3267,6 +3374,10 @@ public final class Main extends Activity {
     gridAdapter = adapter;
     gridVolumes = volumes;
     g.setAdapter(adapter);
+    final android.os.Handler mainHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    g.addOnLayoutChangeListener(
+        (v, l, t, r, b, ol, ot, or, ob) ->
+            mainHandler.post(() -> fitTwoRows(g, list.size(), adapter, fitCoverH)));
     g.setOnItemClickListener(
         (p, v, pos, id) -> {
           remember();

@@ -41,6 +41,30 @@ public class OrderTest {
   }
 
   @Test
+  public void browserCopySuffixIsNotVolumeNumber() {
+    Order.Volume a = Order.volume("일본삼국 3권 [공금] (2).zip");
+    assertEquals(3, a.number);
+    assertEquals("일본삼국", a.title);
+    assertEquals("일본삼국 3권", Order.shelfTitle("일본삼국 3권 [공금] (2)", true));
+    Order.Volume a2 = Order.volume("일본삼국 3권 (2) [공금].zip");
+    assertEquals(3, a2.number);
+    assertEquals("일본삼국", a2.title);
+    Order.Volume b = Order.volume("카케구루이 트윈 13권 (1).zip");
+    assertEquals(13, b.number);
+    assertEquals("카케구루이 트윈", b.title);
+    assertEquals(15, Order.volume("[코믹] 고블린 슬레이어 15권.zip").number);
+    assertEquals("고블린 슬레이어", Order.volume("[코믹] 고블린 슬레이어 15권.zip").title);
+    assertEquals(4, Order.volume("하늘 Vol.4 (1).zip").number);
+    assertEquals(5, Order.volume("하늘 Ch.5 (2).zip").number);
+    assertEquals("상", Order.volume("하늘 상권 (1).zip").partLabel);
+    // 다른 권 표기가 없으면 (3)이 권 번호다.
+    assertEquals(3, Order.volume("하늘 (3).zip").number);
+    assertEquals("하늘", Order.volume("하늘 (3).zip").title);
+    assertEquals(1, Order.volume("Mob Psycho 100 (1).zip").number);
+    assertEquals("Mob Psycho 100", Order.volume("Mob Psycho 100 (1).zip").title);
+  }
+
+  @Test
   public void volumeNames() {
     assertEquals("하늘", Order.series("하늘 02권.zip"));
     assertEquals("Atlas", Order.series("Atlas 10.cbz"));

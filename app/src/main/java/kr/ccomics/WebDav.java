@@ -189,9 +189,10 @@ final class WebDav {
       "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:propfind xmlns:D=\"DAV:\"><D:prop>"
           + "<D:resourcetype/><D:getcontentlength/><D:getlastmodified/><D:displayname/></D:prop></D:propfind>";
 
-  /** 폴더 바로 아래 항목을 돌려준다(폴더 자신은 뺀다). 429/일시 오류는 짧게 재시도한다. */
+  /** 폴더 바로 아래 항목을 돌려준다(폴더 자신은 뺀다). 429·5xx·일시 끊김은 짧게 재시도한다. */
   static List<Entry> list(String dirUrl, String auth) throws IOException {
     HttpUrl base = HttpUrl.get(dirUrl.endsWith("/") ? dirUrl : dirUrl + "/");
+    IOException last = null;
     for (int attempt = 0; attempt < 4; attempt++) {
       Request.Builder req =
           new Request.Builder()
@@ -200,7 +201,8 @@ final class WebDav {
               .method("PROPFIND", RequestBody.create(PROPFIND, XML));
       if (!auth.isEmpty()) req.header("Authorization", auth);
       try (Response res = call(req.build())) {
-        if ((res.code() == 429 || res.code() == 503) && attempt < 3) {
+        if ((res.code() == 429 || res.code() >= 500) && attempt < 3) {
+          last = fail(res.code(), dirUrl);
           sleepRetry(res, attempt);
           continue;
         }
@@ -208,9 +210,22 @@ final class WebDav {
         ResponseBody body = res.body();
         if (body == null) throw new IOException(targetName(dirUrl) + "가 빈 응답을 보냈습니다.");
         return parse(base, body.byteStream());
+      } catch (FileNotFoundException e) {
+        throw e;
+      } catch (InterruptedIOException e) {
+        if (e instanceof SocketTimeoutException && attempt < 3) {
+          last = e;
+          sleepRetry(null, attempt);
+          continue;
+        }
+        throw e;
+      } catch (IOException e) {
+        if (attempt >= 3 || (e.getMessage() != null && e.getMessage().contains("비밀번호"))) throw e;
+        last = e;
+        sleepRetry(null, attempt);
       }
     }
-    throw fail(429, dirUrl);
+    throw last != null ? last : fail(429, dirUrl);
   }
 
   static long retryDelayMs(Response res, int attempt) {
@@ -938,7 +953,8 @@ final class WebDav {
    * 디스크 .part/.map 생성, 전역 잠금, 종료 스레드 없이 끝 64KB(목차)와 정확한 표지 바이트 범위만 읽어 속도를 극대화한다.
    */
   static final class QuickChannel implements SeekableByteChannel {
-    private static final int TAIL_SPAN = 64 << 10;
+    // Archive.validateDirectoryInfo가 최대 65,557바이트를 읽으므로 128KB를 한 번에 받아 추가 21B 요청과 목차 재요청을 없앤다.
+    private static final int TAIL_SPAN = 128 << 10;
     private static final int READ_WINDOW = 64 << 10;
     private static final long MAX_MEM_BYTES = 24L << 20;
 
@@ -1002,17 +1018,18 @@ final class WebDav {
         }
         forgetDirect(url);
       }
-      // 1) PROPFIND로 크기를 이미 알면 명시적 bytes=start-end 1회 요청으로 끝 64KB만 받는다.
+      // 1) PROPFIND로 크기를 이미 알면 명시적 bytes=start-end 1회 요청으로 끝 128KB만 받는다.
       if (knownSize > 0) {
         long start = Math.max(0L, knownSize - tailSpan);
-        for (int attempt = 0; attempt < 3; attempt++) {
+        long expectedLen = knownSize - start;
+        for (int attempt = 0; attempt < 4; attempt++) {
           Request.Builder req =
               new Request.Builder()
                   .url(url)
                   .header("Range", "bytes=" + start + "-" + (knownSize - 1));
           if (!auth.isEmpty()) req.header("Authorization", auth);
           try (Response res = call(req.build())) {
-            if ((res.code() == 429 || res.code() == 503) && attempt < 2) {
+            if ((res.code() == 429 || res.code() >= 500) && attempt < 3) {
               sleepRetry(res, attempt);
               continue;
             }
@@ -1020,8 +1037,21 @@ final class WebDav {
               long total = parseContentRangeTotal(res.header("Content-Range", ""));
               if (total == knownSize) {
                 ResponseBody body = res.body();
-                if (body == null) throw new IOException(targetName(url) + "가 빈 응답을 보냈습니다.");
+                if (body == null) {
+                  if (attempt < 3) {
+                    pauseRetry(attempt);
+                    continue;
+                  }
+                  throw new IOException(targetName(url) + "가 빈 응답을 보냈습니다.");
+                }
                 byte[] bytes = body.bytes();
+                if (bytes.length != expectedLen) {
+                  if (attempt < 3) {
+                    pauseRetry(attempt);
+                    continue;
+                  }
+                  throw new EOFException(targetName(url) + " 응답이 중간에 끊겼습니다.");
+                }
                 recordResolved(res, total);
                 sizeOut[0] = total;
                 return bytes;
@@ -1030,32 +1060,62 @@ final class WebDav {
               ResponseBody body = res.body();
               if (body != null && body.contentLength() <= tailSpan) {
                 byte[] all = body.bytes();
-                recordResolved(res, all.length);
-                sizeOut[0] = all.length;
-                return all;
+                if (all.length > 0) {
+                  recordResolved(res, all.length);
+                  sizeOut[0] = all.length;
+                  return all;
+                }
               }
             }
             if (res.code() == 401 || res.code() == 403 || res.code() == 404)
               throw fail(res.code(), url);
             break;
+          } catch (FileNotFoundException e) {
+            throw e;
+          } catch (InterruptedIOException e) {
+            if (e instanceof SocketTimeoutException && attempt < 3) {
+              pauseRetry(attempt);
+              continue;
+            }
+            throw e;
+          } catch (IOException e) {
+            if (attempt < 3 && (e.getMessage() == null || !e.getMessage().contains("비밀번호"))) {
+              pauseRetry(attempt);
+              continue;
+            }
+            throw e;
           }
         }
       }
-      // 2) suffix range bytes=-65536
-      for (int attempt = 0; attempt < 3; attempt++) {
+      // 2) suffix range bytes=-131072
+      for (int attempt = 0; attempt < 4; attempt++) {
         Request.Builder req = new Request.Builder().url(url).header("Range", "bytes=-" + tailSpan);
         if (!auth.isEmpty()) req.header("Authorization", auth);
         try (Response res = call(req.build())) {
-          if ((res.code() == 429 || res.code() == 503) && attempt < 2) {
+          if ((res.code() == 429 || res.code() >= 500) && attempt < 3) {
             sleepRetry(res, attempt);
             continue;
           }
           if (res.code() == 206) {
-            long total = parseContentRangeTotal(res.header("Content-Range", ""));
+            long[] cr = parseContentRange(res.header("Content-Range", ""));
+            long total = cr != null ? cr[2] : parseContentRangeTotal(res.header("Content-Range", ""));
             if (total > 0) {
               ResponseBody body = res.body();
-              if (body == null) throw new IOException(targetName(url) + "가 빈 응답을 보냈습니다.");
+              if (body == null) {
+                if (attempt < 3) {
+                  pauseRetry(attempt);
+                  continue;
+                }
+                throw new IOException(targetName(url) + "가 빈 응답을 보냈습니다.");
+              }
               byte[] bytes = body.bytes();
+              if (bytes.length == 0 || (cr != null && bytes.length != (cr[1] - cr[0] + 1))) {
+                if (attempt < 3) {
+                  pauseRetry(attempt);
+                  continue;
+                }
+                throw new EOFException(targetName(url) + " 응답이 중간에 끊겼습니다.");
+              }
               recordResolved(res, total);
               sizeOut[0] = total;
               return bytes;
@@ -1065,14 +1125,30 @@ final class WebDav {
             long cl = res.body().contentLength();
             if (cl > 0 && cl <= tailSpan) {
               byte[] all = res.body().bytes();
-              recordResolved(res, all.length);
-              sizeOut[0] = all.length;
-              return all;
+              if (all.length == cl) {
+                recordResolved(res, all.length);
+                sizeOut[0] = all.length;
+                return all;
+              }
             }
           }
           if (res.code() == 401 || res.code() == 403 || res.code() == 404)
             throw fail(res.code(), url);
           break;
+        } catch (FileNotFoundException e) {
+          throw e;
+        } catch (InterruptedIOException e) {
+          if (e instanceof SocketTimeoutException && attempt < 3) {
+            pauseRetry(attempt);
+            continue;
+          }
+          throw e;
+        } catch (IOException e) {
+          if (attempt < 3 && (e.getMessage() == null || !e.getMessage().contains("비밀번호"))) {
+            pauseRetry(attempt);
+            continue;
+          }
+          throw e;
         }
       }
       // 3) 폴백: HEAD 또는 bytes=0-0으로 전체 크기 확인 후 명시적 끝 범위 요청
@@ -1145,11 +1221,17 @@ final class WebDav {
           long[] cr = parseContentRange(res.header("Content-Range", ""));
           if (cr != null && cr[0] == start && (expectedTotal <= 0 || cr[2] == expectedTotal)) {
             ResponseBody body = res.body();
-            if (body != null) return body.bytes();
+            if (body != null) {
+              byte[] data = body.bytes();
+              if (data.length == (end - start + 1)) return data;
+            }
           }
         } else if (res.code() == 200 && start == 0 && end == expectedTotal - 1) {
           ResponseBody body = res.body();
-          if (body != null) return body.bytes();
+          if (body != null) {
+            byte[] data = body.bytes();
+            if (data.length == expectedTotal) return data;
+          }
         }
         return null;
       } catch (IOException ignored) {
@@ -1158,7 +1240,8 @@ final class WebDav {
     }
 
     private byte[] fetchRangeDirect(long start, long end) throws IOException {
-      for (int attempt = 0; attempt < 4; attempt++) {
+      IOException last = null, hard = null;
+      for (int attempt = 0; attempt < 5 && hard == null; attempt++) {
         String target = directUrl != null ? directUrl : url;
         boolean useAuth = directUrl == null || directNeedsAuth;
         Request.Builder req =
@@ -1173,19 +1256,67 @@ final class WebDav {
             forgetDirect(url);
             continue;
           }
-          if ((res.code() == 429 || res.code() == 503) && attempt < 3) {
+          if ((res.code() == 429 || res.code() >= 500) && attempt < 4) {
+            last = fail(res.code(), url);
             sleepRetry(res, attempt);
             continue;
           }
-          if (res.code() != 206 && !(res.code() == 200 && start == 0 && end == length - 1))
-            throw fail(res.code() == 200 ? 416 : res.code(), url);
-          if (directUrl == null) recordResolved(res, length);
+          if (res.code() != 206 && !(res.code() == 200 && start == 0 && end == length - 1)) {
+            hard = fail(res.code() == 200 ? 416 : res.code(), url);
+            break;
+          }
+          if (res.code() == 206) {
+            // 서버가 요청과 다른 구간을 돌려주면 엉뚱한 위치에 끼워 표지가 깨지므로 다시 받는다.
+            long[] cr = parseContentRange(res.header("Content-Range", ""));
+            if (cr != null && cr[0] != start) {
+              last = new IOException(targetName(url) + "가 요청과 다른 구간을 보냈습니다.");
+              directUrl = null;
+              directNeedsAuth = true;
+              forgetDirect(url);
+              pauseRetry(attempt);
+              continue;
+            }
+          }
           ResponseBody body = res.body();
-          if (body == null) throw new IOException(targetName(url) + "가 빈 응답을 보냈습니다.");
-          return body.bytes();
+          byte[] data = body == null ? new byte[0] : body.bytes();
+          long expectedLen = end - start + 1;
+          if (data.length != expectedLen && end >= start) {
+            last = new EOFException(targetName(url) + " 응답이 중간에 끊겼습니다.");
+            if (attempt >= 1 && directUrl != null && !directUrl.equals(url)) {
+              directUrl = null;
+              directNeedsAuth = true;
+              forgetDirect(url);
+            }
+            pauseRetry(attempt);
+            continue;
+          }
+          if (directUrl == null) recordResolved(res, length);
+          return data;
+        } catch (FileNotFoundException | InterruptedIOException e) {
+          if (e instanceof java.net.SocketTimeoutException && attempt < 4) {
+            last = e;
+            pauseRetry(attempt);
+            continue;
+          }
+          throw e;
+        } catch (IOException e) {
+          // 연결 끊김·응답 도중 끊김·일시 시간 초과는 짧게 쉬고 다시 받는다.
+          if (attempt >= 4) throw e;
+          last = e;
+          pauseRetry(attempt);
         }
       }
-      throw fail(429, url);
+      if (hard != null) throw hard;
+      throw last != null ? last : fail(429, url);
+    }
+
+    private static void pauseRetry(int attempt) throws InterruptedIOException {
+      try {
+        Thread.sleep(Math.min(4000L, 500L * (attempt + 1)));
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new InterruptedIOException();
+      }
     }
 
     private boolean isCovered(long start, long endExclusive) {

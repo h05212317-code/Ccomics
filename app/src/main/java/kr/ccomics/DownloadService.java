@@ -24,6 +24,16 @@ public final class DownloadService extends Service {
   static final int DONE_NOTIF_ID = 202;
   static final int SCAN_DONE_NOTIF_ID = 203;
 
+  /** PikPak은 권당 CDN 속도 상한이 있어 최대 3권을 각각 독립 8연결(제속도)로 동시 다운로드한다. PC 원격(Funnel)은 1권씩. */
+  static final int PIKPAK_CONCURRENT_BOOKS = 3;
+  /** 단위 테스트에서 localhost MockWebServer로 다권 병렬 동작을 검증할 때만 사용한다(운영은 0). */
+  static volatile int testConcurrentOverride = 0;
+
+  static int maxConcurrentFor(Target t) {
+    if (testConcurrentOverride > 0) return testConcurrentOverride;
+    return t != null && WebDav.isPikPak(t.url) ? PIKPAK_CONCURRENT_BOOKS : 1;
+  }
+
   private static final ExecutorService EXECUTOR = Executors.newCachedThreadPool();
   private static final ExecutorService SCAN_EXECUTOR = Executors.newSingleThreadExecutor();
   private static final AtomicInteger NEXT_ID = new AtomicInteger(1);
@@ -77,14 +87,36 @@ public final class DownloadService extends Service {
     void onScanFinished(List<Long> finishedIds, List<String> problems);
   }
 
+  static final class ActiveSlot {
+    final Target target;
+    final RemoteBooks.Cancel cancel;
+    volatile long doneBytes;
+    volatile long totalBytes;
+    volatile long lastReportedDone;
+    volatile boolean preempted;
+
+    ActiveSlot(Target target, RemoteBooks.Cancel cancel) {
+      this.target = target;
+      this.cancel = cancel;
+    }
+  }
+
   static final class Session {
     final int id;
     final ArrayDeque<Target> queue = new ArrayDeque<>();
-    Target current;
-    RemoteBooks.Cancel itemCancel;
+    final List<ActiveSlot> activeSlots = new ArrayList<>();
+    final List<String> failedItems = new ArrayList<>();
+    final Object speedLock = new Object();
+    final long[] sampleTimes = new long[20];
+    final long[] sampleBytes = new long[20];
+    int sampleHead;
+    int sampleCount;
+    long sessionStartedAt;
+    long sessionBytesTotal;
+    Exception firstItemError;
+    int runningWorkers;
     volatile boolean running = true;
     volatile boolean stopAll;
-    volatile boolean preempted;
     volatile boolean batchMode;
     volatile long openBookId;
     volatile int totalPlanned;
@@ -102,13 +134,67 @@ public final class DownloadService extends Service {
     }
 
     boolean containsOuterLocked(String outer) {
-      if (current != null && outer.equals(current.outerUrl())) return true;
+      for (ActiveSlot slot : activeSlots) {
+        if (outer.equals(slot.target.outerUrl())) return true;
+      }
       for (Target t : queue) if (outer.equals(t.outerUrl())) return true;
       return false;
     }
 
+    ActiveSlot findActiveOuterLocked(String outer) {
+      for (ActiveSlot slot : activeSlots) {
+        if (outer.equals(slot.target.outerUrl())) return slot;
+      }
+      return null;
+    }
+
+    boolean allActiveSupportParallelLocked() {
+      for (ActiveSlot slot : activeSlots) {
+        if (maxConcurrentFor(slot.target) <= 1) return false;
+      }
+      return true;
+    }
+
     int remainingLocked() {
-      return (current != null ? 1 : 0) + queue.size();
+      return activeSlots.size() + queue.size();
+    }
+
+    String recordAndFormatSpeed(long deltaBytes, long now) {
+      synchronized (speedLock) {
+        if (sessionStartedAt == 0L) {
+          sessionStartedAt = now;
+          sampleTimes[0] = now;
+          sampleBytes[0] = 0L;
+          sampleHead = 0;
+          sampleCount = 1;
+        }
+        if (deltaBytes > 0L) sessionBytesTotal += deltaBytes;
+        int lastIdx = (sampleHead + sampleCount - 1) % sampleTimes.length;
+        if (now - sampleTimes[lastIdx] >= 250L) {
+          if (sampleCount < sampleTimes.length) {
+            int idx = (sampleHead + sampleCount) % sampleTimes.length;
+            sampleTimes[idx] = now;
+            sampleBytes[idx] = sessionBytesTotal;
+            sampleCount++;
+          } else {
+            sampleTimes[sampleHead] = now;
+            sampleBytes[sampleHead] = sessionBytesTotal;
+            sampleHead = (sampleHead + 1) % sampleTimes.length;
+          }
+        }
+        long refTime = sessionStartedAt;
+        long refBytes = 0L;
+        for (int i = 0; i < sampleCount; i++) {
+          int idx = (sampleHead + i) % sampleTimes.length;
+          long age = now - sampleTimes[idx];
+          if (age <= 3000L && age >= 400L) {
+            refTime = sampleTimes[idx];
+            refBytes = sampleBytes[idx];
+            break;
+          }
+        }
+        return Main.formatSpeed(sessionBytesTotal - refBytes, now - refTime);
+      }
     }
   }
 
@@ -347,7 +433,7 @@ public final class DownloadService extends Service {
         String outer = target.outerUrl();
         cur.openBookId = target.bookId;
         lastValidSessionId = cur.id;
-        if (cur.current != null && outer.equals(cur.current.outerUrl())) {
+        if (cur.findActiveOuterLocked(outer) != null) {
           // 이미 지금 받고 있는 책이면 그대로 끝까지 받고 열기만 연결한다.
           return cur.id;
         }
@@ -361,19 +447,38 @@ public final class DownloadService extends Service {
             break;
           }
         }
-        if (cur.current != null && !cur.preempted) {
-          // 기존 받던 책은 조각이 남아 있으므로 뒤로 미루고, 새로 누른 책을 먼저 받은 뒤 기존 책도 이어 받는다.
-          cur.queue.addFirst(cur.current);
+        boolean hasFreeParallelSlot =
+            cur.activeSlots.isEmpty()
+                || (cur.activeSlots.size() < maxConcurrentFor(target)
+                    && cur.allActiveSupportParallelLocked());
+        if (hasFreeParallelSlot) {
           cur.queue.addFirst(target);
-          cur.batchMode = true;
           if (!existed) cur.totalPlanned++;
-          cur.preempted = true;
-          cancelToPreempt = cur.itemCancel;
+          if (cur.remainingLocked() > 1) cur.batchMode = true;
+          dispatchWorkersLocked(appCtx, cur);
           sid = cur.id;
         } else {
-          cur.queue.addFirst(target);
-          if (!existed) cur.totalPlanned++;
-          if (cur.queue.size() > 1) cur.batchMode = true;
+          // 동시 슬롯이 가득 차면 가장 뒤에 시작한 일반 받기 1개를 뒤로 미루고, 새로 누른 책을 즉시 먼저 받는다.
+          ActiveSlot victim = null;
+          for (int i = cur.activeSlots.size() - 1; i >= 0; i--) {
+            ActiveSlot candidate = cur.activeSlots.get(i);
+            if (!candidate.preempted) {
+              victim = candidate;
+              break;
+            }
+          }
+          if (victim != null) {
+            cur.queue.addFirst(victim.target);
+            cur.queue.addFirst(target);
+            cur.batchMode = true;
+            if (!existed) cur.totalPlanned++;
+            victim.preempted = true;
+            cancelToPreempt = victim.cancel;
+          } else {
+            cur.queue.addFirst(target);
+            if (!existed) cur.totalPlanned++;
+            if (cur.remainingLocked() > 1) cur.batchMode = true;
+          }
           sid = cur.id;
         }
       } else {
@@ -391,7 +496,7 @@ public final class DownloadService extends Service {
     return sid;
   }
 
-  /** 미리 받기: 이미 받기가 진행 중이면 취소하지 않고 대기열(FIFO)에 추가한다. */
+  /** 미리 받기: 이미 받기가 진행 중이면 취소하지 않고 대기열(FIFO)에 추가하며 여유 병렬 슬롯이 있으면 즉시 시작한다. */
   static EnqueueResult enqueueBatch(Context ctx, List<Target> targets) {
     if (targets == null || targets.isEmpty()) return new EnqueueResult(0, 0, false);
     Context appCtx = ctx.getApplicationContext();
@@ -415,6 +520,7 @@ public final class DownloadService extends Service {
         sid = cur.id;
         appended = true;
         if (added > 0) {
+          dispatchWorkersLocked(appCtx, cur);
           DownloadService svc = instance;
           if (svc != null) svc.updateNotification(cur);
         }
@@ -469,7 +575,28 @@ public final class DownloadService extends Service {
 
   private static void launchSession(Context appCtx, Session session) {
     ensureForegroundStarted(appCtx);
-    EXECUTOR.execute(() -> runSession(appCtx, session));
+    synchronized (LOCK) {
+      if (active == session && session.running && !session.stopAll) {
+        dispatchWorkersLocked(appCtx, session);
+      }
+    }
+  }
+
+  private static void dispatchWorkersLocked(Context appCtx, Session session) {
+    while (session.running && !session.stopAll && active == session && !session.queue.isEmpty()) {
+      Target next = session.queue.peekFirst();
+      if (next == null) break;
+      int maxConc = maxConcurrentFor(next);
+      boolean canStart =
+          session.activeSlots.isEmpty()
+              || (session.activeSlots.size() < maxConc && session.allActiveSupportParallelLocked());
+      if (!canStart) break;
+      session.queue.pollFirst();
+      ActiveSlot slot = new ActiveSlot(next, new RemoteBooks.Cancel());
+      session.activeSlots.add(slot);
+      session.runningWorkers++;
+      EXECUTOR.execute(() -> runSlot(appCtx, session, slot));
+    }
   }
 
   /** 화면 이동·뒤로가기·다른 책 열기 시 자동 열기 예약만 해제하고 진행 중인 다운로드는 백그라운드 보관으로 계속 유지한다. */
@@ -485,7 +612,7 @@ public final class DownloadService extends Service {
 
   static void cancelActive(Context ctx) {
     Session prev;
-    RemoteBooks.Cancel itemCancel = null;
+    List<RemoteBooks.Cancel> toCancel = Collections.emptyList();
     boolean stillWorking;
     synchronized (LOCK) {
       prev = active;
@@ -495,14 +622,17 @@ public final class DownloadService extends Service {
         prev.stopAll = true;
         prev.running = false;
         prev.queue.clear();
-        itemCancel = prev.itemCancel;
+        if (!prev.activeSlots.isEmpty()) {
+          toCancel = new ArrayList<>(prev.activeSlots.size());
+          for (ActiveSlot slot : prev.activeSlots) toCancel.add(slot.cancel);
+          prev.activeSlots.clear();
+        }
         active = null;
       }
       LOCK.notifyAll();
       stillWorking = isAnyWorkRunningLocked();
     }
-    if (itemCancel != null) {
-      RemoteBooks.Cancel c = itemCancel;
+    for (RemoteBooks.Cancel c : toCancel) {
       c.markCancelled();
       EXECUTOR.execute(c::cancel);
     }
@@ -515,232 +645,217 @@ public final class DownloadService extends Service {
     if (l != null && prev != null) l.onDownloadCancelled(prev.id);
   }
 
-  private static void runSession(Context appCtx, Session session) {
-    List<String> failedItems = new ArrayList<>();
-    Exception firstItemError = null;
+  private static void updateSessionProgress(Session session, ActiveSlot slot, long done, long total) {
+    long prevDone = slot.lastReportedDone;
+    long delta = done > prevDone ? done - prevDone : 0L;
+    slot.lastReportedDone = done;
+    slot.doneBytes = done;
+    slot.totalBytes = total;
+    long now = System.currentTimeMillis();
+    String rate = session.recordAndFormatSpeed(delta, now);
+
+    int activeCount;
+    int completed;
+    int totalPlanned;
+    long sumDone = 0L;
+    long sumTotal = 0L;
+    String firstTitle = "";
+    String origin = WebDav.isPikPak(slot.target.url) ? "PikPak" : "PC";
+    boolean openingActive = false;
+    boolean batchMode;
+    synchronized (LOCK) {
+      if (active != session || session.stopAll || !session.running) return;
+      activeCount = session.activeSlots.size();
+      completed = session.completedCount;
+      totalPlanned = Math.max(completed + activeCount, session.totalPlanned);
+      batchMode = session.batchMode;
+      for (int i = 0; i < activeCount; i++) {
+        ActiveSlot s = session.activeSlots.get(i);
+        sumDone += Math.max(0L, s.doneBytes);
+        sumTotal += Math.max(0L, s.totalBytes);
+        if (i == 0) {
+          firstTitle = s.target.title;
+          origin = WebDav.isPikPak(s.target.url) ? "PikPak" : "PC";
+        }
+        if (session.openBookId > 0 && s.target.bookId == session.openBookId) openingActive = true;
+      }
+    }
+    if (activeCount <= 0) return;
+    int pct = sumTotal > 0 ? (int) Math.min(100, sumDone * 100 / sumTotal) : 0;
+    String actionLabel =
+        openingActive && activeCount == 1 ? "받는 중" : (batchMode ? "미리 받는 중" : "받는 중");
+    String prefix;
+    if (activeCount > 1) {
+      prefix = "[" + completed + "/" + totalPlanned + " · " + activeCount + "권 동시] ";
+    } else {
+      int curPos = Math.min(totalPlanned, completed + 1);
+      prefix = totalPlanned > 1 ? "[" + curPos + "/" + totalPlanned + "] " : "";
+    }
+    String banner =
+        String.format(
+            Locale.KOREA,
+            "%s%s에서 %s %d%%  ·  %d / %dMB%s",
+            prefix,
+            origin,
+            actionLabel,
+            pct,
+            sumDone >> 20,
+            sumTotal >> 20,
+            rate);
+    String titlePart;
+    if (activeCount > 1) {
+      titlePart =
+          (firstTitle.isEmpty()
+                  ? activeCount + "권 동시"
+                  : firstTitle + " 외 " + (activeCount - 1) + "권")
+              + " · ";
+    } else {
+      titlePart = firstTitle.isEmpty() ? "" : firstTitle + " · ";
+    }
+    String nText =
+        titlePart
+            + pct
+            + "% ("
+            + (sumDone >> 20)
+            + "/"
+            + (sumTotal >> 20)
+            + "MB)"
+            + (rate.isEmpty() ? "" : rate.replace("  ·  ", " · "));
+    session.notifTitle = prefix + origin + "에서 " + actionLabel;
+    session.percent = pct;
+    session.bannerText = banner;
+    session.notifText = nText;
+    Listener l = listener;
+    if (l != null && active == session) l.onDownloadProgress(session.id, banner);
+    if (now - session.lastNotifAt >= 350) {
+      session.lastNotifAt = now;
+      DownloadService svc = instance;
+      if (svc != null && active == session) svc.updateNotification(session);
+    }
+  }
+
+  private static void runSlot(Context appCtx, Session session, ActiveSlot slot) {
+    Target t = slot.target;
+    boolean saved = false;
+    boolean openNow = false;
+    Exception itemFailure = null;
     try {
-      while (true) {
-        Target t;
-        RemoteBooks.Cancel cancel;
-        int pos, count;
-        boolean isOpeningTarget;
-        synchronized (LOCK) {
-          if (session.stopAll || !session.running || active != session) {
-            throw new InterruptedIOException("취소");
-          }
-          t = session.queue.pollFirst();
-          if (t == null) {
-            session.current = null;
-            session.itemCancel = null;
-            break;
-          }
-          session.current = t;
-          session.preempted = false;
-          cancel = new RemoteBooks.Cancel();
-          session.itemCancel = cancel;
-          pos = session.completedCount + 1;
-          count = Math.max(pos, session.totalPlanned);
-          isOpeningTarget = (session.openBookId > 0 && t.bookId == session.openBookId);
-        }
-
-        if (RemoteBooks.has(appCtx, t.url)) {
-          synchronized (LOCK) {
-            session.completedCount++;
-            session.current = null;
-            session.itemCancel = null;
-            if (isOpeningTarget) session.openBookId = 0L;
-          }
-          notifyBookSaved(session, t, isOpeningTarget);
-          continue;
-        }
-
-        String origin = WebDav.isPikPak(t.url) ? "PikPak" : "PC";
-        String actionLabel = isOpeningTarget ? "받는 중" : (session.batchMode ? "미리 받는 중" : "받는 중");
-        final long[] speedState = {0L, 0L};
-
-        try {
-          RemoteBooks.download(
-              appCtx,
-              t.url,
-              t.auth,
-              new RemoteBooks.Progress() {
-                public void update(long done, long total) {
-                  long now = System.currentTimeMillis();
-                  if (speedState[0] == 0L) {
-                    speedState[0] = now;
-                    speedState[1] = done;
-                  }
-                  int pct = total > 0 ? (int) Math.min(100, done * 100 / total) : 0;
-                  String rate = Main.formatSpeed(done - speedState[1], now - speedState[0]);
-                  int curPos, curCount;
-                  synchronized (LOCK) {
-                    curPos = session.completedCount + 1;
-                    curCount = Math.max(curPos, session.totalPlanned);
-                  }
-                  String dynPrefix = curCount > 1 ? "[" + curPos + "/" + curCount + "] " : "";
-                  String titlePrefix = curCount > 1 ? "[" + curPos + "/" + curCount + "] " : "";
-                  session.notifTitle = titlePrefix + origin + "에서 " + actionLabel;
-                  String banner =
-                      String.format(
-                          Locale.KOREA,
-                          "%s%s에서 %s %d%%  ·  %d / %dMB%s",
-                          dynPrefix,
-                          origin,
-                          actionLabel,
-                          pct,
-                          done >> 20,
-                          total >> 20,
-                          rate);
-                  String nText =
-                      (t.title.isEmpty() ? "" : t.title + " · ")
-                          + pct
-                          + "% ("
-                          + (done >> 20)
-                          + "/"
-                          + (total >> 20)
-                          + "MB)"
-                          + (rate.isEmpty() ? "" : rate.replace("  ·  ", " · "));
-                  session.percent = pct;
-                  session.bannerText = banner;
-                  session.notifText = nText;
-                  Listener l = listener;
-                  if (l != null && active == session) l.onDownloadProgress(session.id, banner);
-                  if (now - session.lastNotifAt >= 350) {
-                    session.lastNotifAt = now;
-                    DownloadService svc = instance;
-                    if (svc != null && active == session) svc.updateNotification(session);
-                  }
-                }
-
-                public boolean cancelled() {
-                  return session.stopAll
-                      || !session.running
-                      || cancel.isCancelled()
-                      || active != session;
-                }
-              },
-              cancel);
-        } catch (InterruptedIOException interrupted) {
-          boolean wasPreempted;
-          synchronized (LOCK) {
-            wasPreempted = session.preempted && !session.stopAll && active == session;
-            session.preempted = false;
-            session.current = null;
-            session.itemCancel = null;
-          }
-          if (wasPreempted) continue; // 우선 열기 책이 앞으로 끼어들어 현재 책은 대기열에 보존됨
-          throw interrupted;
-        } catch (Exception itemErr) {
-          boolean hasMore;
-          synchronized (LOCK) {
-            session.current = null;
-            session.itemCancel = null;
-            if (session.openBookId > 0 && t.bookId == session.openBookId) session.openBookId = 0L;
-            hasMore = !session.stopAll && active == session && !session.queue.isEmpty();
-          }
-          if (hasMore) {
-            if (firstItemError == null) firstItemError = itemErr;
-            String label = t.title.isEmpty() ? "항목" : t.title;
-            failedItems.add(label + ": " + Library.reason(itemErr));
-            continue;
-          }
-          if (session.completedCount > 0) {
-            if (firstItemError == null) firstItemError = itemErr;
-            String label = t.title.isEmpty() ? "항목" : t.title;
-            failedItems.add(label + ": " + Library.reason(itemErr));
-            break;
-          }
-          throw itemErr;
-        }
-
-        boolean openNow;
-        synchronized (LOCK) {
-          session.completedCount++;
-          session.current = null;
-          session.itemCancel = null;
-          openNow = session.openBookId > 0 && t.bookId == session.openBookId;
-          if (openNow) session.openBookId = 0L;
-        }
-        notifyBookSaved(session, t, openNow);
-      }
-
-      boolean wasActive;
-      int completed;
-      long openId;
-      boolean batch;
-      boolean stillWorking;
-      synchronized (LOCK) {
-        wasActive = (active == session && !session.stopAll);
-        session.running = false;
-        if (active == session) active = null;
-        LOCK.notifyAll();
-        completed = session.completedCount;
-        openId = session.openBookId;
-        batch = session.batchMode;
-        stillWorking = isAnyWorkRunningLocked();
-      }
-      if (!wasActive) return;
-      pendingRefresh = true;
-      DownloadService svc = instance;
-      if (svc != null) {
-        if (!stillWorking) svc.stopForegroundClean();
-        else svc.refreshActiveNotification();
-      }
-
-      Listener l = listener;
-      if (!failedItems.isEmpty() && completed == 0 && firstItemError != null) {
-        if (l != null) l.onDownloadFailed(session.id, firstItemError, batch);
-        else postFailureNotification(appCtx, session, Library.reason(firstItemError));
-        return;
-      }
-      if (l != null) {
-        l.onDownloadFinished(session.id, openId, completed, batch);
-        if (!failedItems.isEmpty()) {
-          String summary =
-              completed
-                  + "권 저장 완료, "
-                  + failedItems.size()
-                  + "권 실패:\n"
-                  + android.text.TextUtils.join("\n", failedItems);
-          l.onDownloadFailed(session.id, new java.io.IOException(summary), true);
-        }
+      if (RemoteBooks.has(appCtx, t.url)) {
+        saved = true;
       } else {
-        if (!batch && openId > 0) pendingOpenBookId = openId;
-        postCompletionNotification(appCtx, session, completed);
+        RemoteBooks.download(
+            appCtx,
+            t.url,
+            t.auth,
+            new RemoteBooks.Progress() {
+              public void update(long done, long total) {
+                updateSessionProgress(session, slot, done, total);
+              }
+
+              public boolean cancelled() {
+                return session.stopAll
+                    || !session.running
+                    || slot.cancel.isCancelled()
+                    || active != session;
+              }
+            },
+            slot.cancel);
+        saved = true;
       }
-    } catch (Exception e) {
-      boolean wasActive;
-      boolean batch;
-      boolean stillWorking;
-      synchronized (LOCK) {
-        wasActive = (active == session);
-        batch = session.batchMode;
-        session.running = false;
-        session.current = null;
-        session.itemCancel = null;
-        if (wasActive) active = null;
-        LOCK.notifyAll();
-        stillWorking = isAnyWorkRunningLocked();
+    } catch (InterruptedIOException interrupted) {
+      // 선점(preempted) 또는 전체 취소 시에는 오류로 기록하지 않는다.
+      if (!slot.preempted && !session.stopAll && active == session) {
+        itemFailure = interrupted;
       }
-      DownloadService svc = instance;
-      if (svc != null) {
-        if (!stillWorking) svc.stopForegroundClean();
-        else svc.refreshActiveNotification();
+    } catch (Exception err) {
+      itemFailure = err;
+    }
+
+    boolean notifySaved = false;
+    boolean finishNow = false;
+    int completed = 0;
+    long openId = 0L;
+    boolean batch = false;
+    boolean stillWorking = false;
+    List<String> failedCopy = Collections.emptyList();
+    Exception firstErrCopy = null;
+
+    synchronized (LOCK) {
+      session.activeSlots.remove(slot);
+      session.runningWorkers = Math.max(0, session.runningWorkers - 1);
+      boolean sessionAlive = (active == session && !session.stopAll && session.running);
+      if (saved && sessionAlive) {
+        session.completedCount++;
+        openNow = session.openBookId > 0 && t.bookId == session.openBookId;
+        if (openNow) session.openBookId = 0L;
+        notifySaved = true;
+      } else if (itemFailure != null && sessionAlive) {
+        if (session.openBookId > 0 && t.bookId == session.openBookId) session.openBookId = 0L;
+        if (session.firstItemError == null) session.firstItemError = itemFailure;
+        String label = t.title.isEmpty() ? "항목" : t.title;
+        session.failedItems.add(label + ": " + Library.reason(itemFailure));
       }
-      Listener l = listener;
-      if (e instanceof InterruptedIOException) {
-        if (l != null && wasActive) l.onDownloadCancelled(session.id);
+      if (sessionAlive) {
+        dispatchWorkersLocked(appCtx, session);
+        if (session.runningWorkers == 0 && session.queue.isEmpty()) {
+          finishNow = true;
+          session.running = false;
+          active = null;
+          LOCK.notifyAll();
+          completed = session.completedCount;
+          openId = session.openBookId;
+          batch = session.batchMode;
+          failedCopy = new ArrayList<>(session.failedItems);
+          firstErrCopy = session.firstItemError;
+          stillWorking = isAnyWorkRunningLocked();
+        }
+      }
+    }
+
+    if (notifySaved) {
+      notifyBookSaved(session, t, openNow);
+    }
+    if (!finishNow) return;
+
+    pendingRefresh = true;
+    DownloadService svc = instance;
+    if (svc != null) {
+      if (!stillWorking) svc.stopForegroundClean();
+      else svc.refreshActiveNotification();
+    }
+
+    Listener l = listener;
+    if (!failedCopy.isEmpty() && completed == 0 && firstErrCopy != null) {
+      if (firstErrCopy instanceof InterruptedIOException) {
+        if (l != null) l.onDownloadCancelled(session.id);
+      } else if (l != null) {
+        l.onDownloadFailed(session.id, firstErrCopy, batch);
       } else {
-        if (l != null && wasActive) l.onDownloadFailed(session.id, e, batch);
-        else if (wasActive) postFailureNotification(appCtx, session, Library.reason(e));
+        postFailureNotification(appCtx, session, Library.reason(firstErrCopy));
       }
+      return;
+    }
+    if (l != null) {
+      l.onDownloadFinished(session.id, openId, completed, batch);
+      if (!failedCopy.isEmpty()) {
+        String summary =
+            completed
+                + "권 저장 완료, "
+                + failedCopy.size()
+                + "권 실패:\n"
+                + android.text.TextUtils.join("\n", failedCopy);
+        l.onDownloadFailed(session.id, new java.io.IOException(summary), true);
+      }
+    } else {
+      if (!batch && openId > 0) pendingOpenBookId = openId;
+      postCompletionNotification(appCtx, session, completed);
     }
   }
 
   private static void notifyBookSaved(Session session, Target t, boolean openNow) {
     pendingRefresh = true;
     Listener l = listener;
-    if (l != null && active == session) {
+    if (l != null && isCurrentSession(session.id)) {
       l.onDownloadBookSaved(session.id, t.bookId, openNow);
     } else if (openNow) {
       pendingOpenBookId = t.bookId;

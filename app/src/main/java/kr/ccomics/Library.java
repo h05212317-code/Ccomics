@@ -442,16 +442,49 @@ final class Library extends SQLiteOpenHelper {
     if (failure.get() != null) throw failure.get();
   }
 
-  /** WebDAV 원격 책 표지·쪽수 색인을 6개 스레드 + 무디스크 QuickChannel + DB 배치 커밋으로 고속 처리한다. */
-  private void indexPendingWebDav(long token, ArrayList<Long> pending, Notice notice) {
-    final int workers = Math.min(6, Math.max(1, pending.size()));
-    final ArrayDeque<Long> queue = new ArrayDeque<>(pending);
+  /** 한 번 갱신에서 일시 오류(끊김·시간 초과·429 등)로 실패한 책을 다시 확인하기 전 쉬는 간격(차례별). */
+  static final long[] WEBDAV_RETRY_DELAYS_MS = {1500L, 4000L};
+
+  /**
+   * WebDAV 원격 책 표지·쪽수 색인을 무디스크 QuickChannel + DB 배치 커밋으로 고속 처리한다. 실패한 책은
+   * 같은 갱신 안에서 직링크 캐시를 비우고 잠시 쉬었다가 동시 연결을 줄여 다시 확인하며, 마지막까지 실패한 책만 오류로 남긴다.
+   */
+  private void indexPendingWebDav(long token, ArrayList<Long> pending, Notice notice, boolean pikpak) {
+    final int[] done = {0};
+    final int[] total = {pending.size()};
+    List<Long> round = new ArrayList<>(pending);
+    for (int attempt = 0; attempt <= WEBDAV_RETRY_DELAYS_MS.length && !round.isEmpty(); attempt++) {
+      if (attempt > 0) {
+        try {
+          Thread.sleep(WEBDAV_RETRY_DELAYS_MS[attempt - 1]);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          return;
+        }
+      }
+      boolean last = attempt == WEBDAV_RETRY_DELAYS_MS.length;
+      int maxWorkers = attempt == 0 ? (pikpak ? 4 : 6) : (last ? 1 : 2);
+      round = indexWebDavRound(token, round, pending, notice, done, total, maxWorkers, last);
+    }
+  }
+
+  /** 한 차례 색인. 마지막 차례가 아니면 실패한 책은 오류를 기록하지 않고 돌려준다(진행 수도 올리지 않음). */
+  private List<Long> indexWebDavRound(
+      long token,
+      List<Long> ids,
+      ArrayList<Long> pending,
+      Notice notice,
+      int[] done,
+      int[] total,
+      int maxWorkers,
+      boolean lastRound) {
+    final int workers = Math.min(maxWorkers, Math.max(1, ids.size()));
+    final ArrayDeque<Long> queue = new ArrayDeque<>(ids);
+    final List<Long> failed = Collections.synchronizedList(new ArrayList<>());
     final Object queueLock = new Object();
     final Object dbLock = new Object();
     final List<Runnable> dbWrites = new ArrayList<>(16);
     final int[] active = {0};
-    final int[] done = {0};
-    final int[] total = {pending.size()};
     final Runnable flushDb =
         () -> {
           synchronized (dbLock) {
@@ -539,6 +572,11 @@ final class Library extends SQLiteOpenHelper {
                       }
                     }
                   } catch (Exception e) {
+                    WebDav.forgetDirect(b.url);
+                    if (!lastRound) {
+                      failed.add(id);
+                      continue;
+                    }
                     String errMsg = reason(e);
                     boolean shouldFlush;
                     synchronized (dbLock) {
@@ -575,6 +613,8 @@ final class Library extends SQLiteOpenHelper {
       flushDb.run();
       pool.shutdownNow();
     }
+    if (!failed.isEmpty()) notice.changed();
+    return new ArrayList<>(failed);
   }
 
   void scan(long source, Notice notice) throws Exception {
@@ -653,8 +693,8 @@ final class Library extends SQLiteOpenHelper {
     SharedPreferences rules = ctx.getSharedPreferences("options", 0);
     String rulesKey = "rules-" + source;
     if (rules.getInt(rulesKey, 0) < RULES) recheckBundles(source, token, pending);
-    if (isWebDav && pending.size() > 1) {
-      indexPendingWebDav(token, pending, notice);
+    if (isWebDav && !pending.isEmpty()) {
+      indexPendingWebDav(token, pending, notice, WebDav.isPikPak(url));
     } else {
       int n = 0;
       for (int k = 0; k < pending.size(); k++) {
@@ -718,7 +758,7 @@ final class Library extends SQLiteOpenHelper {
   /** 인식 규칙이 바뀐 뒤 한 번, 이미 열리던 책 중 권 ZIP 묶음인 것을 찾아 권별로 나눈다. */
   static final int RULES = 5;
   /** 로컬 DB 제목·시리즈 재정리 버전(저장소 재접속 없이 백그라운드 1회 실행). */
-  static final int RENORM_VERSION = 8;
+  static final int RENORM_VERSION = 10;
 
   final java.util.concurrent.ConcurrentHashMap<Long, Integer> coverVersions =
       new java.util.concurrent.ConcurrentHashMap<>();

@@ -626,6 +626,43 @@ public class ReaderFrameTest {
     assertEquals(180, host.prefs.getInt("thumbWidthDp", -1));
   }
 
+  /** 와이드 화면에서 권이 두 줄이면 스크롤 없이 두 줄이 한 화면에 다 들어가야 한다. */
+  @Test
+  @Config(qualifiers = "w1000dp-h600dp")
+  public void twoRowsOfVolumesFitWithoutScrolling() {
+    host.frame = new android.widget.FrameLayout(host);
+    host.setContentView(host.frame);
+    host.db.exec("UPDATE books SET title='메이드 1권',series='메이드',grp='series:메이드',pages=132 WHERE id=1");
+    for (int i = 2; i <= 8; i++)
+      host.db.exec(
+          "INSERT INTO books(id,title,series,grp,pages) VALUES(?,?,'메이드','series:메이드',132)",
+          i,
+          "메이드 " + i + "권");
+    host.books = host.db.books();
+    host.groups.clear();
+    for (Library.Book b : host.books)
+      host.groups.computeIfAbsent(b.grp, k -> new java.util.ArrayList<>()).add(b);
+    host.selected = "series:메이드";
+    host.renderLibrary();
+    int w = host.dp(1000), h = host.dp(600);
+    for (int pass = 0; pass < 4; pass++) {
+      host.frame.measure(
+          android.view.View.MeasureSpec.makeMeasureSpec(w, 1073741824),
+          android.view.View.MeasureSpec.makeMeasureSpec(h, 1073741824));
+      host.frame.layout(0, 0, w, h);
+      org.robolectric.shadows.ShadowLooper.idleMainLooper();
+    }
+    android.widget.GridView g = host.grid;
+    int cols = g.getNumColumns();
+    assertTrue("expected 2 rows, cols=" + cols, cols >= 4 && cols < 8);
+    assertEquals(8, g.getChildCount());
+    android.view.View last = g.getChildAt(g.getChildCount() - 1);
+    assertTrue(
+        "second row bottom " + last.getBottom() + " must fit in " + (g.getHeight() - g.getPaddingBottom()),
+        last.getBottom() <= g.getHeight() - g.getPaddingBottom());
+    assertFalse(g.canScrollVertically(1));
+  }
+
   @Test
   public void ratingGroupingToggleIsIndependentOfSortAndCustomOrderRespectsRatingBoundary()
       throws Exception {
