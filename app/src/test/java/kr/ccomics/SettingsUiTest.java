@@ -90,6 +90,14 @@ public class SettingsUiTest {
       assertEquals(Main.SETTINGS_LIBRARY, host.settingsPage);
       assertTrue(host.settingsDirty);
 
+      Switch cloudSw = findSwitch(host.settingsOverlay, "1권만 받아도 구름 채우기");
+      assertNotNull(cloudSw);
+      assertTrue(host.cloudFillOnAny());
+      cloudSw.performClick();
+      assertFalse(host.cloudFillOnAny());
+      cloudSw.performClick();
+      assertTrue(host.cloudFillOnAny());
+
       // 테마 세그먼트 클릭 시 어둡게로 전환되면서 설정 화면이 유지된다.
       TextView darkBtn = findText(host.settingsOverlay, "어둡게");
       assertNotNull(darkBtn);

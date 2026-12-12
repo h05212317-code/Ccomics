@@ -116,6 +116,11 @@ public final class Main extends Activity {
   Map<String, List<Library.Book>> groups = new LinkedHashMap<>();
   Map<String, SeriesEntry> entries = new LinkedHashMap<>();
   boolean entriesHideTags = true;
+  boolean entriesCloudAny = true;
+
+  boolean cloudFillOnAny() {
+    return prefs == null || prefs.getBoolean("cloudFillOnAny", true);
+  }
   final SpannableString[] starSpans = new SpannableString[6];
   boolean starSpansDark;
   boolean starSpansReady;
@@ -153,7 +158,12 @@ public final class Main extends Activity {
     final int remoteState;
     final Set<String> shelves;
 
-    SeriesEntry(String grp, List<Library.Book> books, boolean hideTags, Set<String> downloaded) {
+    SeriesEntry(
+        String grp,
+        List<Library.Book> books,
+        boolean hideTags,
+        Set<String> downloaded,
+        boolean cloudFillOnAny) {
       this.grp = grp;
       this.books = books;
       Library.Book first = books.get(0);
@@ -161,7 +171,7 @@ public final class Main extends Activity {
       int maxRating = 0, maxCustom = 0;
       long opened = 0, added = 0;
       boolean fav = false, reading = false, done = false;
-      boolean allExt = !books.isEmpty(), allCached = !books.isEmpty();
+      boolean allExt = !books.isEmpty(), allCached = !books.isEmpty(), anyCached = false;
       Set<String> sh = null;
       StringBuilder blob = new StringBuilder();
       for (int i = 0; i < books.size(); i++) {
@@ -177,7 +187,9 @@ public final class Main extends Activity {
         if (!Library.external(b)) {
           allExt = false;
           allCached = false;
-        } else if (!WebDav.isUrl(b.url) || !RemoteBooks.has(downloaded, b.url)) {
+        } else if (WebDav.isUrl(b.url) && RemoteBooks.has(downloaded, b.url)) {
+          anyCached = true;
+        } else {
           allCached = false;
         }
         if (!b.shelf.isEmpty()) {
@@ -202,7 +214,8 @@ public final class Main extends Activity {
       this.hasFav = fav;
       this.hasReading = reading;
       this.hasDone = done;
-      this.remoteState = !allExt ? REMOTE_NONE : (allCached ? REMOTE_CACHED : REMOTE_CLOUD);
+      boolean filled = cloudFillOnAny ? anyCached : allCached;
+      this.remoteState = !allExt ? REMOTE_NONE : (filled ? REMOTE_CACHED : REMOTE_CLOUD);
       this.shelves = sh == null ? Collections.emptySet() : sh;
       String base = books.size() + "권";
       String favSuffix = fav ? "  ·  즐겨찾기" : "";
@@ -1623,7 +1636,10 @@ public final class Main extends Activity {
 
   void ensureEntries() {
     boolean hideTags = prefs.getBoolean("hideVolumeTags", true);
-    if (entries.size() == groups.size() && entriesHideTags == hideTags) {
+    boolean cloudAny = cloudFillOnAny();
+    if (entries.size() == groups.size()
+        && entriesHideTags == hideTags
+        && entriesCloudAny == cloudAny) {
       boolean same = true;
       for (Map.Entry<String, List<Library.Book>> e : groups.entrySet()) {
         SeriesEntry se = entries.get(e.getKey());
@@ -1638,24 +1654,31 @@ public final class Main extends Activity {
     Map<String, SeriesEntry> built = new LinkedHashMap<>(groups.size() * 2);
     for (Map.Entry<String, List<Library.Book>> e : groups.entrySet()) {
       if (!e.getValue().isEmpty()) {
-        built.put(e.getKey(), new SeriesEntry(e.getKey(), e.getValue(), hideTags, downloaded));
+        built.put(
+            e.getKey(),
+            new SeriesEntry(e.getKey(), e.getValue(), hideTags, downloaded, cloudAny));
       }
     }
     entries = built;
     entriesHideTags = hideTags;
+    entriesCloudAny = cloudAny;
   }
 
   void refreshRemoteEntries() {
     Set<String> downloaded = RemoteBooks.downloadedNames(this);
     boolean hideTags = prefs.getBoolean("hideVolumeTags", true);
+    boolean cloudAny = cloudFillOnAny();
     Map<String, SeriesEntry> built = new LinkedHashMap<>(groups.size() * 2);
     for (Map.Entry<String, List<Library.Book>> e : groups.entrySet()) {
       if (!e.getValue().isEmpty()) {
-        built.put(e.getKey(), new SeriesEntry(e.getKey(), e.getValue(), hideTags, downloaded));
+        built.put(
+            e.getKey(),
+            new SeriesEntry(e.getKey(), e.getValue(), hideTags, downloaded, cloudAny));
       }
     }
     entries = built;
     entriesHideTags = hideTags;
+    entriesCloudAny = cloudAny;
     if (isDestroyed() || reader != null) return;
     if (settingsPage == SETTINGS_NONE && !arrangeMode) {
       if (sectionAdapter != null) {
@@ -1696,7 +1719,11 @@ public final class Main extends Activity {
       entries.put(
           grp,
           new SeriesEntry(
-              grp, group, prefs.getBoolean("hideVolumeTags", true), RemoteBooks.downloadedNames(this)));
+              grp,
+              group,
+              prefs.getBoolean("hideVolumeTags", true),
+              RemoteBooks.downloadedNames(this),
+              cloudFillOnAny()));
   }
 
   static final class DownloadRowHolder {
@@ -2233,6 +2260,7 @@ public final class Main extends Activity {
     if (keep) remember();
     int token = ++snapshotId;
     boolean hideTags = prefs.getBoolean("hideVolumeTags", true);
+    boolean cloudAny = cloudFillOnAny();
     snapshots.execute(
         () -> {
           List<Library.Book> all = db.books();
@@ -2258,7 +2286,8 @@ public final class Main extends Activity {
           for (Map.Entry<String, List<Library.Book>> e : sorted.entrySet()) {
             List<Library.Book> group = e.getValue();
             Order.sortBooks(group);
-            built.put(e.getKey(), new SeriesEntry(e.getKey(), group, hideTags, downloaded));
+            built.put(
+                e.getKey(), new SeriesEntry(e.getKey(), group, hideTags, downloaded, cloudAny));
           }
           runOnUiThread(
               () -> {
@@ -2267,6 +2296,7 @@ public final class Main extends Activity {
                 groups = sorted;
                 entries = built;
                 entriesHideTags = hideTags;
+                entriesCloudAny = cloudAny;
                 if (reader == null) renderLibrary();
               });
         });

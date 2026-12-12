@@ -485,6 +485,16 @@ final class SettingsUi {
                 host.settingsDirty = true;
               });
 
+          addSwitchRow(
+              displayCard,
+              "1권만 받아도 구름 채우기",
+              "끄면 전권 보관 시에만 채움",
+              host.cloudFillOnAny(),
+              on -> {
+                host.prefs.edit().putBoolean("cloudFillOnAny", on).apply();
+                host.settingsDirty = true;
+              });
+
           // ── 3. 저장 공간 ──
           LinearLayout storageCard = section(content, "저장 공간");
 

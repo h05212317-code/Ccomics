@@ -304,15 +304,21 @@ public class RemoteBooksTest {
       assertEquals(Main.REMOTE_NONE, host.entries.get("series:mix").remoteState);
       assertEquals(Main.REMOTE_NONE, host.entries.get("series:loc").remoteState);
 
-      // 1권만 다운로드 완료 -> 메인 책장은 아직 빈 구름, 상세 책장에서 1권은 파란 구름 / 2권은 빈 구름
+      // 1권만 다운로드 완료 -> 기본값(1권만 받아도 구름 채우기 ON)에서는 메인 책장도 파란 구름
+      assertTrue(host.cloudFillOnAny());
       assertTrue(RemoteBooks.file(host, u1).createNewFile());
       host.refreshRemoteEntries();
-      assertEquals(Main.REMOTE_CLOUD, host.entries.get("series:ext").remoteState);
+      assertEquals(Main.REMOTE_CACHED, host.entries.get("series:ext").remoteState);
       java.util.Set<String> downloaded = RemoteBooks.downloadedNames(host);
       assertTrue(RemoteBooks.has(downloaded, u1));
       assertFalse(RemoteBooks.has(downloaded, u2));
 
-      // 2권도 다운로드 완료 -> 전체권이 보관함에 있으므로 메인 책장도 파란 구름
+      // 토글 OFF(전권 보관 시에만 채움) -> 1권만 있을 때는 빈 구름, 2권 모두 받아야 파란 구름
+      host.prefs.edit().putBoolean("cloudFillOnAny", false).apply();
+      host.refreshRemoteEntries();
+      assertEquals(Main.REMOTE_CLOUD, host.entries.get("series:ext").remoteState);
+
+      // 2권도 다운로드 완료 -> 전체권이 보관함에 있으므로 OFF 상태에서도 파란 구름
       assertTrue(RemoteBooks.file(host, u2).createNewFile());
       host.refreshRemoteEntries();
       assertEquals(Main.REMOTE_CACHED, host.entries.get("series:ext").remoteState);
