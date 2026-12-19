@@ -504,4 +504,87 @@ public class DownloadServiceTest {
       s.shutdown();
     }
   }
+
+  @Test
+  public void autoRetriesTransientStreamFailureAndSupportsManualRetry() throws Exception {
+    byte[] bytes1 = new byte[1_600_000];
+    byte[] bytes2 = new byte[1_200_000];
+    new Random(131).nextBytes(bytes1);
+    new Random(132).nextBytes(bytes2);
+    java.util.concurrent.atomic.AtomicInteger flakyProbes =
+        new java.util.concurrent.atomic.AtomicInteger();
+    java.util.concurrent.atomic.AtomicBoolean manualRecovered =
+        new java.util.concurrent.atomic.AtomicBoolean();
+    MockWebServer s = new MockWebServer();
+    s.setDispatcher(
+        new Dispatcher() {
+          public MockResponse dispatch(RecordedRequest r) {
+            String path = r.getPath();
+            if (path.contains("flaky")) {
+              if ("bytes=0-0".equals(r.getHeader("Range"))) {
+                flakyProbes.incrementAndGet();
+                return RemoteBooksTest.range(bytes1, r, 512_000);
+              }
+              // 첫 시도 동안은 조각마다 스트림 조기 종료를 일으키고, 자동 재시도(2번째 probe)부터 정상 응답한다.
+              if (flakyProbes.get() <= 1) {
+                return RemoteBooksTest.range(bytes1, r, 512_000)
+                    .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY);
+              }
+              return RemoteBooksTest.range(bytes1, r, 512_000);
+            }
+            if (path.contains("manual")) {
+              if (!manualRecovered.get()) return new MockResponse().setResponseCode(404);
+              return RemoteBooksTest.range(bytes2, r, 512_000);
+            }
+            return RemoteBooksTest.range(bytes2, r, 512_000);
+          }
+        });
+    s.start();
+    Context ctx = RuntimeEnvironment.getApplication();
+    RemoteBooks.clear(ctx);
+    RemoteBooks.testRetryDelayMs = 15L;
+    DownloadService.autoRetryCooldownMs = 30L;
+    DownloadService.setListener(null);
+    String uFlaky = s.url("/pikpak/flaky-auto.zip").toString();
+    String uManual = s.url("/pikpak/manual-404.zip").toString();
+    try {
+      DownloadService.enqueueBatch(
+          ctx,
+          Arrays.asList(
+              new DownloadService.Target(401L, uFlaky, "일시끊김권", ""),
+              new DownloadService.Target(402L, uManual, "수동재시도권", "")));
+      long deadline = System.currentTimeMillis() + 15_000;
+      while (DownloadService.isRunning() && System.currentTimeMillis() < deadline) {
+        Thread.sleep(30);
+      }
+      assertFalse(DownloadService.isRunning());
+      // 일시 스트림 끊김은 자동 1회 재시도로 저장 완료되고, 404 영구 오류는 실패로 남는다.
+      assertTrue("transient failure should auto-recover", RemoteBooks.has(ctx, uFlaky));
+      assertArrayEquals(
+          bytes1, java.nio.file.Files.readAllBytes(RemoteBooks.file(ctx, uFlaky).toPath()));
+      assertFalse("404 should not succeed yet", RemoteBooks.has(ctx, uManual));
+      DownloadService.QueueSnapshot snap = DownloadService.snapshot();
+      assertNotNull(snap);
+      assertEquals(1, snap.doneCount);
+      assertEquals(1, snap.failedCount);
+
+      // 복구 후 팝업 수동 재시도(retryItem)로 실패 항목만 다시 받으면 저장 완료된다.
+      manualRecovered.set(true);
+      assertTrue(DownloadService.retryItem(ctx, uManual));
+      long deadline2 = System.currentTimeMillis() + 15_000;
+      while (DownloadService.isRunning() && System.currentTimeMillis() < deadline2) {
+        Thread.sleep(30);
+      }
+      assertFalse(DownloadService.isRunning());
+      assertTrue("manual retry should complete failed item", RemoteBooks.has(ctx, uManual));
+      assertArrayEquals(
+          bytes2, java.nio.file.Files.readAllBytes(RemoteBooks.file(ctx, uManual).toPath()));
+    } finally {
+      RemoteBooks.testRetryDelayMs = -1L;
+      DownloadService.autoRetryCooldownMs = 1500L;
+      DownloadService.cancelActive(ctx);
+      RemoteBooks.clear(ctx);
+      s.shutdown();
+    }
+  }
 }

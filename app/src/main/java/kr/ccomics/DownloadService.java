@@ -28,6 +28,8 @@ public final class DownloadService extends Service {
   static final int PIKPAK_CONCURRENT_BOOKS = 3;
   /** 단위 테스트에서 localhost MockWebServer로 다권 병렬 동작을 검증할 때만 사용한다(운영은 0). */
   static volatile int testConcurrentOverride = 0;
+  /** 일시적 스트림·연결 오류로 실패한 항목을 대기열 뒤에서 1회 자동 재시도하기 전 짧은 휴식 시간. */
+  static volatile long autoRetryCooldownMs = 1500L;
 
   static int maxConcurrentFor(Target t) {
     if (testConcurrentOverride > 0) return testConcurrentOverride;
@@ -228,6 +230,8 @@ public final class DownloadService extends Service {
     volatile long totalBytes;
     volatile String speedText = "";
     volatile String errorText = "";
+    int autoRetries;
+    volatile long retryNotBeforeAt;
 
     ItemRecord(Target target) {
       this.target = target;
@@ -303,6 +307,8 @@ public final class DownloadService extends Service {
           rec.state = STATE_QUEUED;
           rec.errorText = "";
           rec.speedText = "";
+          rec.autoRetries = 0;
+          rec.retryNotBeforeAt = 0L;
           rec.speed.reset();
         }
         return rec;
@@ -635,6 +641,80 @@ public final class DownloadService extends Service {
     Listener l = listener;
     if (l != null && cur != null && cur.running) l.onDownloadProgress(cur.id, cur.bannerText);
     return true;
+  }
+
+  /** 실패한 항목 1건을 대기열에 다시 넣어 이어받기 재시도한다(진행 중 세션이면 합류, 끝난 세션이면 새로 시작). */
+  static boolean retryItem(Context ctx, String url) {
+    if (ctx == null || url == null || url.isEmpty()) return false;
+    Context appCtx = ctx.getApplicationContext();
+    String outer = RemoteBooks.outer(url);
+    Target toRestart = null;
+    synchronized (LOCK) {
+      Session cur = active;
+      if (cur != null && cur.running && !cur.stopAll) {
+        ItemRecord rec = cur.recordByOuter.get(outer);
+        if (rec == null || rec.state != STATE_FAILED) return false;
+        if (cur.containsOuterLocked(outer)) return false;
+        rec.state = STATE_QUEUED;
+        rec.errorText = "";
+        rec.speedText = "";
+        rec.autoRetries = 0;
+        rec.retryNotBeforeAt = 0L;
+        rec.speed.reset();
+        String label = rec.target.title.isEmpty() ? "항목" : rec.target.title;
+        cur.failedItems.removeIf(s -> s.startsWith(label + ": "));
+        WebDav.forgetDirect(outer);
+        cur.queue.addLast(rec.target);
+        dispatchWorkersLocked(appCtx, cur);
+        DownloadService svc = instance;
+        if (svc != null) svc.updateNotification(cur);
+        Listener l = listener;
+        if (l != null) l.onDownloadProgress(cur.id, cur.bannerText);
+        return true;
+      }
+      Session prev = lastSession;
+      if (prev != null) {
+        ItemRecord rec = prev.recordByOuter.get(outer);
+        if (rec != null && rec.state == STATE_FAILED) {
+          toRestart = rec.target;
+        }
+      }
+    }
+    if (toRestart == null) return false;
+    WebDav.forgetDirect(outer);
+    return enqueueBatch(appCtx, Collections.singletonList(toRestart)).addedCount > 0;
+  }
+
+  static boolean isTransientDownloadError(Exception e) {
+    if (e == null || e instanceof InterruptedIOException || e instanceof java.io.FileNotFoundException) {
+      return false;
+    }
+    String msg = Library.reason(e);
+    if (msg == null) return e instanceof RemoteBooks.Incomplete;
+    String lower = msg.toLowerCase(Locale.ROOT);
+    if (msg.contains("비밀번호")
+        || msg.contains("인증에 실패")
+        || msg.contains("찾을 수 없습니다")
+        || msg.contains("손상되었습니다")
+        || msg.contains("저장 공간")
+        || msg.contains("파일 크기를 알려 주지")
+        || msg.contains("연결 정보가 없습니다")) {
+      return false;
+    }
+    return e instanceof RemoteBooks.Incomplete
+        || lower.contains("unexpected end of stream")
+        || msg.contains("끊겼습니다")
+        || msg.contains("지연되었습니다")
+        || msg.contains("연결할 수 없습니다")
+        || msg.contains("(429)")
+        || msg.contains("(500)")
+        || msg.contains("(502)")
+        || msg.contains("(503)")
+        || msg.contains("(504)")
+        || msg.contains("응답하지 않습니다")
+        || msg.contains("일부 조각")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe");
   }
 
   static long consumePendingOpenBookId() {
@@ -993,6 +1073,21 @@ public final class DownloadService extends Service {
     boolean openNow = false;
     Exception itemFailure = null;
     try {
+      long waitUntil = slot.record.retryNotBeforeAt;
+      while (waitUntil > System.currentTimeMillis()) {
+        if (session.stopAll
+            || !session.running
+            || slot.cancel.isCancelled()
+            || active != session) {
+          throw new InterruptedIOException("취소");
+        }
+        try {
+          Thread.sleep(Math.min(100L, waitUntil - System.currentTimeMillis()));
+        } catch (InterruptedException ie) {
+          Thread.currentThread().interrupt();
+          throw new InterruptedIOException("취소");
+        }
+      }
       if (RemoteBooks.has(appCtx, t.url)) {
         saved = true;
       } else {
@@ -1049,13 +1144,26 @@ public final class DownloadService extends Service {
         if (openNow) session.openBookId = 0L;
         notifySaved = true;
       } else if (itemFailure != null && sessionAlive && !slot.singleCancelled) {
-        slot.record.state = STATE_FAILED;
-        slot.record.speedText = "";
-        slot.record.errorText = Library.reason(itemFailure);
-        if (session.openBookId > 0 && t.bookId == session.openBookId) session.openBookId = 0L;
-        if (session.firstItemError == null) session.firstItemError = itemFailure;
-        String label = t.title.isEmpty() ? "항목" : t.title;
-        session.failedItems.add(label + ": " + Library.reason(itemFailure));
+        if (slot.record.autoRetries < 1 && isTransientDownloadError(itemFailure)) {
+          // 일시적 스트림·연결 끊김은 대기열 끝으로 보내 새 CDN 직링크로 1회 자동 이어받기한다.
+          slot.record.autoRetries++;
+          slot.record.state = STATE_QUEUED;
+          slot.record.speedText = "";
+          slot.record.errorText = "";
+          slot.record.speed.reset();
+          slot.record.retryNotBeforeAt =
+              System.currentTimeMillis() + Math.max(0L, autoRetryCooldownMs);
+          WebDav.forgetDirect(t.outerUrl());
+          session.queue.addLast(t);
+        } else {
+          slot.record.state = STATE_FAILED;
+          slot.record.speedText = "";
+          slot.record.errorText = Library.reason(itemFailure);
+          if (session.openBookId > 0 && t.bookId == session.openBookId) session.openBookId = 0L;
+          if (session.firstItemError == null) session.firstItemError = itemFailure;
+          String label = t.title.isEmpty() ? "항목" : t.title;
+          session.failedItems.add(label + ": " + Library.reason(itemFailure));
+        }
       }
       if (sessionAlive) {
         dispatchWorkersLocked(appCtx, session);

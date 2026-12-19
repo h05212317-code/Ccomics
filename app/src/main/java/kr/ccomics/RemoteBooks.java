@@ -54,7 +54,7 @@ final class RemoteBooks {
             .newBuilder()
             .protocols(Collections.singletonList(Protocol.HTTP_1_1))
             .dispatcher(d)
-            .connectionPool(new ConnectionPool(32, 5, TimeUnit.MINUTES))
+            .connectionPool(new ConnectionPool(32, 45, TimeUnit.SECONDS))
             .readTimeout(18, TimeUnit.SECONDS)
             .build();
     DOWNLOAD_POOL =
@@ -395,9 +395,22 @@ final class RemoteBooks {
   }
 
   private static Request.Builder request(String url, String auth) {
-    Request.Builder r = new Request.Builder().url(url);
+    Request.Builder r = new Request.Builder().url(url).header("Accept-Encoding", "identity");
     if (!auth.isEmpty()) r.header("Authorization", auth);
     return r;
+  }
+
+  private static IOException wrapIoError(IOException e, boolean pikpak) {
+    if (e instanceof SocketTimeoutException) {
+      return new IOException((pikpak ? "PikPak" : "PC") + " 응답이 지연되었습니다.");
+    }
+    String msg = e.getMessage();
+    if ((e instanceof java.net.ProtocolException || e instanceof EOFException)
+        && (msg == null || msg.toLowerCase(Locale.ROOT).contains("unexpected end of stream"))) {
+      return new IOException(
+          (pikpak ? "PikPak" : "PC") + " 연결이 중간에 끊겼습니다 (unexpected end of stream)");
+    }
+    return e;
   }
 
   private static boolean isCancelled(Cancel cancel, Progress progress) {
@@ -440,10 +453,13 @@ final class RemoteBooks {
 
   private static ProbeResult probe(String url, String auth, Cancel cancel, Progress progress)
       throws IOException {
+    boolean pikpak = WebDav.isPikPak(url);
     IOException last = null;
     for (int attempt = 0; attempt < ATTEMPTS; attempt++) {
       if (isCancelled(cancel, progress)) throw new CancelledException();
-      Call call = CLIENT.newCall(request(url, auth).header("Range", "bytes=0-0").build());
+      Request.Builder rb = request(url, auth).header("Range", "bytes=0-0");
+      if (attempt > 0) rb.header("Connection", "close");
+      Call call = CLIENT.newCall(rb.build());
       cancel.track(call);
       try (Response res = executeTracked(call, url)) {
         if (res.code() == 429) {
@@ -460,7 +476,14 @@ final class RemoteBooks {
           long total = WebDav.parseContentRangeTotal(cr);
           if (total <= 0)
             throw new IOException(
-                (WebDav.isPikPak(url) ? "PikPak 서버" : "PC 서버") + "가 파일 크기를 알려 주지 않았습니다.");
+                (pikpak ? "PikPak 서버" : "PC 서버") + "가 파일 크기를 알려 주지 않았습니다.");
+          ResponseBody body = res.body();
+          if (body != null) {
+            try {
+              body.bytes();
+            } catch (IOException ignored) {
+            }
+          }
           WebDav.rememberDirect(url, resolved, keepAuth, etag, lastMod, total);
           return new ProbeResult(total, resolved, keepAuth, etag, lastMod);
         }
@@ -474,8 +497,8 @@ final class RemoteBooks {
         throw WebDav.fail(res.code() == 200 ? 416 : res.code(), url);
       } catch (IOException e) {
         if (isCancelled(cancel, progress)) throw new CancelledException();
-        last = e;
-        if (fatal(e)) throw e;
+        last = wrapIoError(e, pikpak);
+        if (fatal(last)) throw last;
         pause(attempt, cancel, progress);
       } finally {
         cancel.untrack(call);
@@ -484,14 +507,47 @@ final class RemoteBooks {
     throw last;
   }
 
+  private static ProbeResult resolveDirectTarget(
+      String url,
+      String auth,
+      long expectedTotal,
+      String expectedEtag,
+      AtomicReference<ProbeResult> targetRef,
+      AtomicReference<IOException> sharedError,
+      Object refreshLock,
+      Cancel cancel,
+      Progress progress)
+      throws IOException {
+    ProbeResult existing = targetRef.get();
+    if (existing != null) return existing;
+    synchronized (refreshLock) {
+      existing = targetRef.get();
+      if (existing != null) return existing;
+      if (isCancelled(cancel, progress)) throw new CancelledException();
+      IOException err = sharedError.get();
+      if (err != null) throw err;
+      ProbeResult fresh = probe(url, auth, cancel, progress);
+      if (fresh.total != expectedTotal) throw new FileChangedException();
+      if (!expectedEtag.isEmpty() && !fresh.etag.isEmpty() && !expectedEtag.equals(fresh.etag)) {
+        throw new FileChangedException();
+      }
+      targetRef.set(fresh);
+      return fresh;
+    }
+  }
+
   private static boolean fatal(IOException e) {
     String m = e.getMessage();
     return e instanceof FileNotFoundException || (m != null && m.contains("비밀번호"));
   }
 
+  /** 단위 테스트에서 재시도 백오프 대기만 단축할 때 사용한다(운영은 -1). */
+  static volatile long testRetryDelayMs = -1L;
+
   private static void pause(int attempt, Cancel cancel, Progress progress)
       throws CancelledException {
-    pauseMs(Math.min(8000L, 500L << attempt), cancel, progress);
+    long custom = testRetryDelayMs;
+    pauseMs(custom >= 0L ? custom : Math.min(8000L, 500L << attempt), cancel, progress);
   }
 
   private static void pauseMs(long delayMs, Cancel cancel, Progress progress)
@@ -598,6 +654,7 @@ final class RemoteBooks {
         long total = probed.total;
         String stamp = probed.stamp();
         AtomicReference<ProbeResult> targetRef = new AtomicReference<>(probed);
+        Object refreshLock = new Object();
         int pieces = (int) ((total + pieceSize - 1) / pieceSize);
         BitSet done =
             part.isFile() && part.length() == total
@@ -631,7 +688,8 @@ final class RemoteBooks {
                       long start = (long) i * pieceSize,
                           end = Math.min(total, start + pieceSize) - 1;
                       long pos = start;
-                      for (int attempt = 0; ; attempt++) {
+                      int stalledAttempts = 0;
+                      for (int totalAttempts = 0; ; totalAttempts++) {
                         if (isCancelled(cancel, progress)) {
                           error.compareAndSet(null, new CancelledException());
                           cancel.cancel();
@@ -639,15 +697,62 @@ final class RemoteBooks {
                         }
                         if (error.get() != null) return;
                         ProbeResult curTarget = targetRef.get();
+                        if (curTarget == null) {
+                          try {
+                            curTarget =
+                                resolveDirectTarget(
+                                    url,
+                                    auth,
+                                    total,
+                                    probed.etag,
+                                    targetRef,
+                                    error,
+                                    refreshLock,
+                                    cancel,
+                                    progress);
+                          } catch (FileChangedException changed) {
+                            error.compareAndSet(null, changed);
+                            return;
+                          } catch (CancelledException ce) {
+                            error.compareAndSet(null, ce);
+                            cancel.cancel();
+                            return;
+                          } catch (IOException re) {
+                            if (isCancelled(cancel, progress)) {
+                              error.compareAndSet(null, new CancelledException());
+                              cancel.cancel();
+                              return;
+                            }
+                            if (error.get() != null) return;
+                            IOException wrapped = wrapIoError(re, pikpak);
+                            stalledAttempts++;
+                            if (fatal(wrapped)
+                                || stalledAttempts >= ATTEMPTS
+                                || totalAttempts + 1 >= ATTEMPTS * 2) {
+                              error.compareAndSet(null, wrapped);
+                              cancel.cancel();
+                              return;
+                            }
+                            try {
+                              pause(Math.min(stalledAttempts, 5), cancel, progress);
+                            } catch (CancelledException ce) {
+                              error.compareAndSet(null, ce);
+                              cancel.cancel();
+                              return;
+                            }
+                            continue;
+                          }
+                        }
                         String fetchUrl = curTarget != null ? curTarget.directUrl : url;
                         String fetchAuth =
                             curTarget == null || curTarget.directNeedsAuth ? auth : "";
-                        Call call =
-                            CLIENT.newCall(
-                                request(fetchUrl, fetchAuth)
-                                    .header("Range", "bytes=" + pos + "-" + end)
-                                    .build());
+                        Request.Builder reqBuilder =
+                            request(fetchUrl, fetchAuth)
+                                .header("Range", "bytes=" + pos + "-" + end);
+                        if (totalAttempts > 0) reqBuilder.header("Connection", "close");
+                        Call call = CLIENT.newCall(reqBuilder.build());
                         cancel.track(call);
+                        long beforePos = pos;
                         try (Response res = executeTracked(call, url)) {
                           if ((res.code() == 401
                                   || res.code() == 403
@@ -658,16 +763,19 @@ final class RemoteBooks {
                             // CDN 서명 링크가 만료됐으면 원래 WebDAV 주소로 1회 재발급받는다.
                             targetRef.compareAndSet(curTarget, null);
                             WebDav.forgetDirect(url);
-                            if (attempt + 1 >= ATTEMPTS) throw WebDav.fail(res.code(), url);
+                            stalledAttempts++;
+                            if (stalledAttempts >= ATTEMPTS || totalAttempts + 1 >= ATTEMPTS * 2)
+                              throw WebDav.fail(res.code(), url);
                             continue;
                           }
                           if (res.code() == 429) {
-                            if (attempt + 1 >= ATTEMPTS) {
+                            stalledAttempts++;
+                            if (stalledAttempts >= ATTEMPTS || totalAttempts + 1 >= ATTEMPTS * 2) {
                               error.compareAndSet(null, WebDav.fail(429, url));
                               cancel.cancel();
                               return;
                             }
-                            pauseMs(WebDav.retryDelayMs(res, attempt), cancel, progress);
+                            pauseMs(WebDav.retryDelayMs(res, totalAttempts), cancel, progress);
                             continue;
                           }
                           if (res.code() == 206) {
@@ -734,18 +842,27 @@ final class RemoteBooks {
                             return;
                           }
                           if (error.get() != null) return;
-                          IOException wrapped =
-                              e instanceof SocketTimeoutException
-                                  ? new IOException((pikpak ? "PikPak" : "PC") + " 응답이 지연되었습니다.")
-                                  : e;
+                          IOException wrapped = wrapIoError(e, pikpak);
+                          // 2회째 이상 스트림/연결 오류가 나면 CDN 엣지 장애·만료 가능성이 크므로 새 직링크를 재발급받는다.
+                          if (totalAttempts >= 1
+                              && curTarget != null
+                              && !curTarget.directUrl.equals(url)) {
+                            targetRef.compareAndSet(curTarget, null);
+                            WebDav.forgetDirect(url);
+                          }
+                          long progressed = pos - beforePos;
+                          if (progressed >= (64 << 10)) stalledAttempts = 0;
+                          else stalledAttempts++;
                           // 끊긴 지점부터 다시 요청한다(받은 바이트는 그대로 둔다).
-                          if (fatal(wrapped) || attempt + 1 >= ATTEMPTS) {
+                          if (fatal(wrapped)
+                              || stalledAttempts >= ATTEMPTS
+                              || totalAttempts + 1 >= ATTEMPTS * 2) {
                             error.compareAndSet(null, wrapped);
                             cancel.cancel();
                             return;
                           }
                           try {
-                            pause(attempt, cancel, progress);
+                            pause(Math.min(stalledAttempts, 5), cancel, progress);
                           } catch (CancelledException ce) {
                             error.compareAndSet(null, ce);
                             cancel.cancel();

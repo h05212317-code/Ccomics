@@ -31,7 +31,7 @@ final class WebDav {
     CLIENT =
         new OkHttpClient.Builder()
             .dispatcher(d)
-            .connectionPool(new ConnectionPool(24, 5, TimeUnit.MINUTES))
+            .connectionPool(new ConnectionPool(24, 45, TimeUnit.SECONDS))
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
@@ -903,6 +903,11 @@ final class WebDav {
           }
         } catch (IOException e) {
           if (closed) continue;
+          if (failures >= 1 && directUrl != null && !directUrl.equals(url)) {
+            directUrl = null;
+            directNeedsAuth = true;
+            forgetDirect(url);
+          }
           boolean authFail = e.getMessage() != null && e.getMessage().contains("비밀번호");
           boolean rateLimited = e.getMessage() != null && e.getMessage().contains("(429)");
           int maxFail = rateLimited ? 6 : 4;
@@ -1326,6 +1331,11 @@ final class WebDav {
           throw e;
         } catch (IOException e) {
           // 연결 끊김·응답 도중 끊김·일시 시간 초과는 짧게 쉬고 다시 받는다.
+          if (attempt >= 1 && directUrl != null && !directUrl.equals(url)) {
+            directUrl = null;
+            directNeedsAuth = true;
+            forgetDirect(url);
+          }
           if (attempt >= 4) throw e;
           last = e;
           pauseRetry(attempt);

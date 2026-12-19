@@ -1728,8 +1728,8 @@ public final class Main extends Activity {
 
   static final class DownloadRowHolder {
     final LinearLayout root;
-    final TextView idx, title, speed, pct, badge, meta;
-    final View cancelBtn, barFill, barEmpty;
+    final TextView idx, title, speed, pct, badge, meta, cancelBtn;
+    final View barFill, barEmpty;
 
     DownloadRowHolder(
         LinearLayout root,
@@ -1739,7 +1739,7 @@ public final class Main extends Activity {
         TextView pct,
         TextView badge,
         TextView meta,
-        View cancelBtn,
+        TextView cancelBtn,
         View barFill,
         View barEmpty) {
       this.root = root;
@@ -2128,6 +2128,8 @@ public final class Main extends Activity {
         h.pct.setText(pctVal + "%");
         h.pct.setVisibility(View.VISIBLE);
         h.badge.setVisibility(View.GONE);
+        h.cancelBtn.setText("✕");
+        h.cancelBtn.setTextColor(muted);
         h.cancelBtn.setVisibility(View.VISIBLE);
         final String targetUrl = it.url;
         h.cancelBtn.setOnClickListener(
@@ -2152,6 +2154,8 @@ public final class Main extends Activity {
         bbg.setCornerRadius(dp(9));
         h.badge.setBackground(bbg);
         h.badge.setVisibility(View.VISIBLE);
+        h.cancelBtn.setText("✕");
+        h.cancelBtn.setTextColor(muted);
         h.cancelBtn.setVisibility(View.VISIBLE);
         final String targetUrl = it.url;
         h.cancelBtn.setOnClickListener(
@@ -2187,7 +2191,19 @@ public final class Main extends Activity {
         bbg.setCornerRadius(dp(9));
         h.badge.setBackground(bbg);
         h.badge.setVisibility(View.VISIBLE);
-        h.cancelBtn.setVisibility(View.GONE);
+        h.cancelBtn.setText("↻");
+        h.cancelBtn.setTextColor(accent);
+        h.cancelBtn.setVisibility(View.VISIBLE);
+        final String retryUrl = it.url;
+        h.cancelBtn.setOnClickListener(
+            v -> {
+              DownloadService.setListener(downloadListener);
+              if (DownloadService.retryItem(Main.this, retryUrl)) {
+                activeDownloadSession = DownloadService.activeSessionId();
+                loadingBook = true;
+                refreshDownloadQueuePopup();
+              }
+            });
         h.meta.setText(it.errorText.isEmpty() ? "다운로드 실패" : it.errorText);
         h.meta.setTextColor(danger);
       }

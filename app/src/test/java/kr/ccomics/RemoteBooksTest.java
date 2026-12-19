@@ -592,6 +592,54 @@ public class RemoteBooksTest {
   }
 
   @Test
+  public void refreshesBrokenCdnRedirectOnUnexpectedEndOfStream() throws Exception {
+    byte[] bytes = new byte[4_500_000];
+    new Random(29).nextBytes(bytes);
+    AtomicInteger gatewayHits = new AtomicInteger();
+    AtomicInteger badCdnHits = new AtomicInteger();
+    AtomicInteger goodCdnHits = new AtomicInteger();
+    MockWebServer s = new MockWebServer();
+    s.setDispatcher(
+        new Dispatcher() {
+          public MockResponse dispatch(RecordedRequest r) {
+            String path = r.getPath();
+            if (path.startsWith("/cdn-bad/")) {
+              if ("bytes=0-0".equals(r.getHeader("Range"))) {
+                return range(bytes, r, 512_000);
+              }
+              badCdnHits.incrementAndGet();
+              // 본문 전송 도중 연결을 강제로 끊어 OkHttp ProtocolException("unexpected end of stream") 유발
+              return range(bytes, r, 512_000)
+                  .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY);
+            }
+            if (path.startsWith("/cdn-good/")) {
+              goodCdnHits.incrementAndGet();
+              return range(bytes, r, 512_000);
+            }
+            int hit = gatewayHits.incrementAndGet();
+            String next = hit == 1 ? "/cdn-bad/pik.zip" : "/cdn-good/pik.zip";
+            return new MockResponse().setResponseCode(302).setHeader("Location", next);
+          }
+        });
+    s.start();
+    Context ctx = RuntimeEnvironment.getApplication();
+    RemoteBooks.clear(ctx);
+    RemoteBooks.testRetryDelayMs = 20L;
+    String url = s.url("/dav/pik-stream.zip").toString();
+    try {
+      File out = RemoteBooks.download(ctx, url, WebDav.auth("u", "p"), quiet());
+      assertArrayEquals(bytes, java.nio.file.Files.readAllBytes(out.toPath()));
+      assertTrue("should hit broken cdn first", badCdnHits.get() >= 2);
+      assertTrue("should re-resolve gateway for fresh cdn", gatewayHits.get() >= 2);
+      assertTrue("should finish via healthy cdn", goodCdnHits.get() >= 2);
+    } finally {
+      RemoteBooks.testRetryDelayMs = -1L;
+      RemoteBooks.clear(ctx);
+      s.shutdown();
+    }
+  }
+
+  @Test
   public void perSourceModesCachedOnlyHiddenAndRemoveSource() throws Exception {
     Main host = org.robolectric.Robolectric.buildActivity(Main.class).get();
     host.prefs = host.getSharedPreferences("per-source-test", 0);
