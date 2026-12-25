@@ -390,4 +390,78 @@ public class SettingsUiTest {
       assertNotEquals(7L, host.entries.get("series:hh").rep.id);
     }
   }
+
+  @Test
+  public void coverFillToggleAppliesToMainShelfAndDetailShelf() throws Exception {
+    Main host = Robolectric.buildActivity(Main.class).get();
+    host.prefs = host.getSharedPreferences("cover-fill-test", 0);
+    host.prefs.edit().clear().apply();
+    host.frame = new FrameLayout(host);
+    host.setContentView(host.frame);
+    host.theme();
+    try (Library lib = new Library(host)) {
+      host.db = lib;
+      lib.exec("INSERT INTO sources(id,url,user,secret) VALUES(1,'content://local/comics','','')");
+      lib.exec(
+          "INSERT INTO books(id,source,url,title,series,grp,size,changed,seen,pages) VALUES"
+              + "(1,1,'c://gt1','은혼 1권','은혼','series:gt',100,1,1,10),"
+              + "(2,1,'c://gt2','은혼 2권','은혼','series:gt',100,1,1,10)");
+      host.books = lib.books();
+      host.groups = new LinkedHashMap<>();
+      for (Library.Book b : host.books) {
+        host.groups.computeIfAbsent(b.grp, k -> new ArrayList<>()).add(b);
+      }
+      host.ensureEntries();
+
+      // 1) 메인 서재(별점 묶기 ListView): 기본은 맞춤(FIT_CENTER)
+      host.selected = "";
+      host.renderLibrary();
+      assertFalse(host.coverFill());
+      assertNotNull(host.sectionAdapter);
+      int tileRowPos = -1;
+      for (int i = 0; i < host.sectionAdapter.getCount(); i++) {
+        if (host.sectionAdapter.getItemViewType(i) == 1) {
+          tileRowPos = i;
+          break;
+        }
+      }
+      assertTrue(tileRowPos >= 0);
+      View mainRow = host.sectionAdapter.getView(tileRowPos, null, host.shelfList);
+      Main.TileHolder mainHolder = ((Main.TileHolder[]) mainRow.getTag())[0];
+      assertEquals(android.widget.ImageView.ScaleType.FIT_CENTER, mainHolder.img.getScaleType());
+
+      // 설정 화면 표지 영역에서 '맞춤' 클릭 -> '채우기'로 전환 및 메인 서재 즉시 반영
+      host.settings();
+      TextView fitBtn = findText(host.settingsOverlay, "맞춤");
+      assertNotNull(fitBtn);
+      fitBtn.performClick();
+      assertTrue(host.coverFill());
+      assertEquals("채우기", fitBtn.getText().toString());
+      View mainRowFilled = host.sectionAdapter.getView(tileRowPos, mainRow, host.shelfList);
+      assertEquals(
+          android.widget.ImageView.ScaleType.CENTER_CROP,
+          ((Main.TileHolder[]) mainRowFilled.getTag())[0].img.getScaleType());
+      host.closeSettings();
+
+      // 2) 만화 내부 서재(GridView): 채우기(CENTER_CROP) 적용 후 '맞춤' 복귀 검증
+      host.selected = "series:gt";
+      host.renderLibrary();
+      assertNotNull(host.gridAdapter);
+      View detailTile = host.gridAdapter.getView(0, null, host.grid);
+      Main.TileHolder detailHolder = (Main.TileHolder) detailTile.getTag();
+      assertEquals(
+          android.widget.ImageView.ScaleType.CENTER_CROP, detailHolder.img.getScaleType());
+
+      host.settings();
+      TextView fillBtn = findText(host.settingsOverlay, "채우기");
+      assertNotNull(fillBtn);
+      fillBtn.performClick();
+      assertFalse(host.coverFill());
+      assertEquals("맞춤", fillBtn.getText().toString());
+      View detailTileFit = host.gridAdapter.getView(0, detailTile, host.grid);
+      assertEquals(
+          android.widget.ImageView.ScaleType.FIT_CENTER,
+          ((Main.TileHolder) detailTileFit.getTag()).img.getScaleType());
+    }
+  }
 }

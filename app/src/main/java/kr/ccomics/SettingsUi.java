@@ -660,6 +660,27 @@ final class SettingsUi {
     LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-2, -2);
     rlp.leftMargin = host.dp(8);
     top.addView(reset, rlp);
+
+    TextView fitBtn = host.label("", 12, host.muted, true);
+    fitBtn.setPadding(host.dp(10), host.dp(4), host.dp(10), host.dp(4));
+    fitBtn.setContentDescription("표지 비율 모드");
+    Runnable refreshFitBtn =
+        () -> {
+          boolean fill = host.coverFill();
+          fitBtn.setText(fill ? "채우기" : "맞춤");
+          fitBtn.setTextColor(fill ? activePillText() : host.muted);
+          fitBtn.setBackground(fill ? pillShape(host.accent, 10) : outlinePill(cardStroke(), 10));
+        };
+    refreshFitBtn.run();
+    fitBtn.setOnClickListener(
+        v -> {
+          boolean next = !host.coverFill();
+          host.setCoverFill(next);
+          refreshFitBtn.run();
+        });
+    LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(-2, -2);
+    flp.leftMargin = host.dp(8);
+    top.addView(fitBtn, flp);
     block.addView(top, -1, -2);
 
     LinearLayout sliderRow = host.row();

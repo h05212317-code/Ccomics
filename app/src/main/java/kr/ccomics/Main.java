@@ -1429,6 +1429,45 @@ public final class Main extends Activity {
     return starSpans[r];
   }
 
+  static final String PREF_COVER_FILL = "coverFill";
+
+  boolean coverFill() {
+    return prefs != null && prefs.getBoolean(PREF_COVER_FILL, false);
+  }
+
+  ImageView.ScaleType coverScaleType() {
+    return coverFill() ? ImageView.ScaleType.CENTER_CROP : ImageView.ScaleType.FIT_CENTER;
+  }
+
+  void setCoverFill(boolean fill) {
+    if (prefs != null) prefs.edit().putBoolean(PREF_COVER_FILL, fill).apply();
+    applyCoverScaleType();
+  }
+
+  void applyCoverScaleType() {
+    ImageView.ScaleType st = coverScaleType();
+    if (grid != null) {
+      for (int i = 0; i < grid.getChildCount(); i++) {
+        View child = grid.getChildAt(i);
+        if (child != null && child.getTag() instanceof TileHolder) {
+          ((TileHolder) child.getTag()).img.setScaleType(st);
+        }
+      }
+      if (gridAdapter != null) gridAdapter.notifyDataSetChanged();
+    }
+    if (shelfList != null) {
+      for (int i = 0; i < shelfList.getChildCount(); i++) {
+        View child = shelfList.getChildAt(i);
+        if (child != null && child.getTag() instanceof TileHolder[]) {
+          for (TileHolder h : (TileHolder[]) child.getTag()) {
+            h.img.setScaleType(st);
+          }
+        }
+      }
+      if (sectionAdapter != null) sectionAdapter.notifyDataSetChanged();
+    }
+  }
+
   int coverWidthDp() {
     if (prefs.contains("thumbWidthDp")) {
       return Math.max(
@@ -3158,7 +3197,7 @@ public final class Main extends Activity {
           LinearLayout tile = col();
           ImageView img = new ImageView(Main.this);
           img.setBackgroundColor(surface);
-          img.setScaleType(ImageView.ScaleType.FIT_CENTER);
+          img.setScaleType(coverScaleType());
           tile.addView(img, new LinearLayout.LayoutParams(-1, coverHeightPx));
           TextView name = label("", 15, ink, true);
           one(name);
@@ -3208,6 +3247,8 @@ public final class Main extends Activity {
             lp.height = coverH;
             h.img.setLayoutParams(lp);
           }
+          ImageView.ScaleType st = coverScaleType();
+          if (h.img.getScaleType() != st) h.img.setScaleType(st);
           loadCover(h.img, item.book);
           h.name.setText(item.title);
           h.sub.setText(item.subtitle);
@@ -3814,7 +3855,7 @@ public final class Main extends Activity {
               LinearLayout tile = col();
               ImageView img = new ImageView(Main.this);
               img.setBackgroundColor(surface);
-              img.setScaleType(ImageView.ScaleType.FIT_CENTER);
+              img.setScaleType(coverScaleType());
               tile.addView(img, new LinearLayout.LayoutParams(-1, (int) (dp(coverWidthDp()) * 1.42f)));
               TextView name = label("", 15, ink, true);
               one(name);
@@ -3841,6 +3882,8 @@ public final class Main extends Activity {
               lp.height = coverH;
               h.img.setLayoutParams(lp);
             }
+            ImageView.ScaleType st = coverScaleType();
+            if (h.img.getScaleType() != st) h.img.setScaleType(st);
             loadCover(h.img, item.book);
             h.name.setText(item.title);
             h.sub.setText(item.subtitle);
