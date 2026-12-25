@@ -77,6 +77,27 @@ final class ToolsIcon extends View {
         p.setStyle(Paint.Style.FILL);
         for (int x = 5; x <= 19; x += 7) c.drawCircle(x, 12, 1.65f, p);
         break;
+      case "settings":
+        c.drawCircle(12f, 12f, 2.9f, p);
+        path.reset();
+        final int teeth = 8;
+        final float rIn = 6.15f, rOut = 8.65f;
+        for (int i = 0; i < teeth; i++) {
+          double base = i * (2.0 * Math.PI / teeth);
+          double a1 = base - 0.22, a2 = base - 0.14, a3 = base + 0.14, a4 = base + 0.22;
+          float x1 = 12f + (float) (rIn * Math.cos(a1)), y1 = 12f + (float) (rIn * Math.sin(a1));
+          float x2 = 12f + (float) (rOut * Math.cos(a2)), y2 = 12f + (float) (rOut * Math.sin(a2));
+          float x3 = 12f + (float) (rOut * Math.cos(a3)), y3 = 12f + (float) (rOut * Math.sin(a3));
+          float x4 = 12f + (float) (rIn * Math.cos(a4)), y4 = 12f + (float) (rIn * Math.sin(a4));
+          if (i == 0) path.moveTo(x1, y1);
+          else path.lineTo(x1, y1);
+          path.lineTo(x2, y2);
+          path.lineTo(x3, y3);
+          path.lineTo(x4, y4);
+        }
+        path.close();
+        c.drawPath(path, p);
+        break;
       case "book":
         line(c, 3, 5, 10, 7);
         line(c, 10, 7, 12, 9);

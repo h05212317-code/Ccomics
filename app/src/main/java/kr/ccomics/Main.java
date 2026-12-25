@@ -2443,40 +2443,7 @@ public final class Main extends Activity {
           });
     }
     if (showAdd) icon(bar, "add", "책 추가", ink, this::addMenu);
-    icon(
-        bar,
-        "more",
-        "더보기",
-        ink,
-        () -> {
-          List<String> items = new ArrayList<>();
-          if (!showSearch) items.add("책 검색");
-          if (!showAdd) items.add("책 추가");
-          if (showFilters && groups.size() >= 2) items.add("작품 합치기");
-          items.add("서재 설정");
-          if (items.size() == 1) {
-            settings();
-            return;
-          }
-          choices(
-              "더보기",
-              items.toArray(new String[0]),
-              i -> {
-                switch (items.get(i)) {
-                  case "책 검색":
-                    searchLibrary();
-                    break;
-                  case "책 추가":
-                    addMenu();
-                    break;
-                  case "작품 합치기":
-                    showMultiMergeDialog(null);
-                    break;
-                  default:
-                    settings();
-                }
-              });
-        });
+    icon(bar, "settings", "설정", ink, this::settings);
     FrameLayout body = new FrameLayout(this);
     root.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
     LinearLayout pane = col();
@@ -4691,6 +4658,30 @@ public final class Main extends Activity {
 
   void settings() {
     showSettingsPage(SETTINGS_LIBRARY, 0);
+  }
+
+  int defaultCoverMode() {
+    int mode = prefs.getInt(Library.PREF_DEFAULT_COVER_MODE, Library.COVER_FIRST);
+    return Math.max(Library.COVER_FIRST, Math.min(Library.COVER_RANDOM, mode));
+  }
+
+  void setDefaultCoverMode(int mode) {
+    int clamped = Math.max(Library.COVER_FIRST, Math.min(Library.COVER_RANDOM, mode));
+    prefs.edit().putInt(Library.PREF_DEFAULT_COVER_MODE, clamped).apply();
+  }
+
+  int applyAllSeriesCovers(int mode) {
+    if (db == null) return 0;
+    Set<Long> repIds = db.applyAllSeriesCovers(mode, new Random());
+    if (repIds.isEmpty()) return 0;
+    for (Library.Book b : books) b.rep = repIds.contains(b.id);
+    for (Map.Entry<String, List<Library.Book>> e : groups.entrySet()) {
+      for (Library.Book b : e.getValue()) b.rep = repIds.contains(b.id);
+    }
+    entries = Collections.emptyMap();
+    ensureEntries();
+    settingsDirty = true;
+    return repIds.size();
   }
 
   void toast(String s) {

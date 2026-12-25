@@ -749,6 +749,8 @@ final class Library extends SQLiteOpenHelper {
   void scan(long source, Notice notice) throws Exception {
     String url = strings("SELECT url FROM sources WHERE id=?", "" + source).get(0);
     long token = System.currentTimeMillis();
+    Set<String> preExistingGroups =
+        new HashSet<>(strings("SELECT DISTINCT grp FROM books WHERE missing=0 AND bundle=0"));
     ArrayList<Long> pending = new ArrayList<>();
     if (ctx.getSharedPreferences("options", 0).getInt("rules-" + source, 0) < 4)
       // 페이지 정렬 규칙이 바뀌어 첫 장(표지)이 달라질 수 있으므로 표지 썸네일을 한 번 다시 만든다.
@@ -818,6 +820,7 @@ final class Library extends SQLiteOpenHelper {
     }
     batch.flush();
     exec("UPDATE books SET missing=1 WHERE source=? AND seen<>?", source, token);
+    applyDefaultCoversToNewGroups(preExistingGroups, new Random());
     notice.changed();
     SharedPreferences rules = ctx.getSharedPreferences("options", 0);
     String rulesKey = "rules-" + source;
@@ -862,9 +865,105 @@ final class Library extends SQLiteOpenHelper {
       }
     }
     reconcileMoved(source, pending);
+    applyDefaultCoversToNewGroups(preExistingGroups, new Random());
     if (isWebDav) purgeMissingRemoteCaches(source);
     rules.edit().putInt(rulesKey, RULES).apply();
     notice.changed();
+  }
+
+  static final String PREF_DEFAULT_COVER_MODE = "defaultCoverMode";
+  static final int COVER_FIRST = 0;
+  static final int COVER_LATEST = 1;
+  static final int COVER_RANDOM = 2;
+
+  static int defaultCoverMode(Context ctx) {
+    int mode = ctx.getSharedPreferences("options", 0).getInt(PREF_DEFAULT_COVER_MODE, COVER_FIRST);
+    return Math.max(COVER_FIRST, Math.min(COVER_RANDOM, mode));
+  }
+
+  /** 정렬된 시리즈 권 목록에서 지정 방식(첫 권·최신 권·랜덤)에 맞는 대표 표지 권을 고른다. */
+  static Book pickCoverBook(List<Book> sortedGroup, int mode, Random rng, long avoidId) {
+    if (sortedGroup == null || sortedGroup.isEmpty()) return null;
+    if (mode == COVER_LATEST) return sortedGroup.get(sortedGroup.size() - 1);
+    if (mode == COVER_RANDOM) {
+      if (sortedGroup.size() == 1) return sortedGroup.get(0);
+      List<Book> candidates = new ArrayList<>(sortedGroup.size());
+      for (Book b : sortedGroup) if (b.id != avoidId) candidates.add(b);
+      if (candidates.isEmpty()) candidates = sortedGroup;
+      return candidates.get((rng != null ? rng : new Random()).nextInt(candidates.size()));
+    }
+    return sortedGroup.get(0);
+  }
+
+  /** 스캔 중 새로 등록된 시리즈 그룹에 현재 설정된 기본 표지 규칙을 적용한다. */
+  int applyDefaultCoversToNewGroups(Set<String> preExistingGroups, Random rng) {
+    int mode = defaultCoverMode(ctx);
+    Map<String, List<Book>> byGroup = new LinkedHashMap<>();
+    for (Book b : books()) {
+      if (preExistingGroups != null && preExistingGroups.contains(b.grp)) continue;
+      byGroup.computeIfAbsent(b.grp, k -> new ArrayList<>()).add(b);
+    }
+    if (byGroup.isEmpty()) return 0;
+    SQLiteDatabase database = getWritableDatabase();
+    int updated = 0;
+    database.beginTransactionNonExclusive();
+    try {
+      for (Map.Entry<String, List<Book>> e : byGroup.entrySet()) {
+        List<Book> list = e.getValue();
+        boolean hasRep = false;
+        for (Book b : list) {
+          if (b.rep) {
+            hasRep = true;
+            break;
+          }
+        }
+        if (hasRep) continue;
+        Order.sortBooks(list);
+        Book chosen = pickCoverBook(list, mode, rng, -1L);
+        if (chosen != null) {
+          database.execSQL("UPDATE books SET rep=(id=?) WHERE grp=?", new Object[] {chosen.id, e.getKey()});
+          updated++;
+        }
+      }
+      database.setTransactionSuccessful();
+    } finally {
+      database.endTransaction();
+    }
+    return updated;
+  }
+
+  /** 현재 서재(최상단)의 모든 작품 대표 표지를 지정 방식(첫 권·최신 권·랜덤)으로 일괄 변경한다. */
+  Set<Long> applyAllSeriesCovers(int mode, Random rng) {
+    Map<String, List<Book>> byGroup = new LinkedHashMap<>();
+    for (Book b : books()) {
+      byGroup.computeIfAbsent(b.grp, k -> new ArrayList<>()).add(b);
+    }
+    Set<Long> chosenIds = new LinkedHashSet<>();
+    if (byGroup.isEmpty()) return chosenIds;
+    SQLiteDatabase database = getWritableDatabase();
+    database.beginTransactionNonExclusive();
+    try {
+      database.execSQL("UPDATE books SET rep=0 WHERE missing=0 AND bundle=0");
+      for (List<Book> list : byGroup.values()) {
+        Order.sortBooks(list);
+        long currentRepId = list.get(0).id;
+        for (Book b : list) {
+          if (b.rep) {
+            currentRepId = b.id;
+            break;
+          }
+        }
+        Book chosen = pickCoverBook(list, mode, rng, mode == COVER_RANDOM ? currentRepId : -1L);
+        if (chosen != null) {
+          database.execSQL("UPDATE books SET rep=1 WHERE id=?", new Object[] {chosen.id});
+          chosenIds.add(chosen.id);
+        }
+      }
+      database.setTransactionSuccessful();
+    } finally {
+      database.endTransaction();
+    }
+    return chosenIds;
   }
 
   /**

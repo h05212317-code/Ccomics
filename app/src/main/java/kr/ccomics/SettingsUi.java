@@ -374,67 +374,22 @@ final class SettingsUi {
     return "";
   }
 
-  /** 1) 서재 설정 화면. */
+  /** 1) 설정 화면. */
   View buildLibrarySettings(int scrollY) {
     return shell(
-        "서재 설정",
+        "설정",
         host::closeSettings,
         null,
         content -> {
-          // ── 1. 폴더 및 서재 ──
-          LinearLayout folderCard = section(content, "폴더 및 서재");
-
-          List<Library.Source> remoteSrcs = host.db != null ? host.db.remoteSources() : Collections.emptyList();
-          int activeRemote = 0, cachedOnlyRemote = 0;
-          for (Library.Source s : remoteSrcs) {
-            int m = host.sourceMode(s.id, s.url);
-            if (m == Main.SOURCE_ON) activeRemote++;
-            else if (m == Main.SOURCE_CACHED_ONLY) cachedOnlyRemote++;
-          }
-          String remoteBadge;
-          String remoteSub;
-          if (remoteSrcs.isEmpty()) {
-            remoteBadge = "없음";
-            remoteSub = "PC 원격 폴더나 PikPak 폴더를 연결하고 관리합니다";
-          } else {
-            remoteBadge = activeRemote + "/" + remoteSrcs.size() + " 켜짐";
-            remoteSub =
-                cachedOnlyRemote > 0
-                    ? "PC · PikPak 폴더별 모드 설정 (" + cachedOnlyRemote + "개 보관본만 보기)"
-                    : "PC · PikPak 폴더별 켜기·보관본만·비밀번호 관리";
-          }
-          addActionRow(
-              folderCard, "원격 폴더 관리", remoteSub, remoteBadge, host::openRemoteSourcesSettings);
-
-          addActionRow(
-              folderCard,
-              "폴더 · 파일 추가",
-              "기기 폴더, Windows 공유, PC 원격, PikPak 연결",
-              null,
-              host::addMenu);
-
-          addActionRow(
-              folderCard,
-              "연결 폴더 다시 읽기",
-              "활성화된 폴더에서 새 책과 표지를 확인합니다",
-              null,
-              () -> {
-                host.closeSettings();
-                host.refreshSources(false);
-              });
-
-          String shelfName = host.shelf.isEmpty() ? "전체 책장" : host.shelf;
-          addActionRow(folderCard, "책장 관리", "책장을 만들거나 이름을 바꿉니다", shelfName, host::shelves);
-
-          // ── 2. 화면 표시 ──
+          // ── 1. 화면 표시 ──
           LinearLayout displayCard = section(content, "화면 표시");
 
           int themeChoice = Math.max(0, Math.min(2, host.prefs.getInt("theme", 0)));
           addSegmentRow(
               displayCard,
-              "화면 테마",
+              "테마",
               null,
-              new String[] {"기기 설정", "밝게", "어둡게"},
+              new String[] {"시스템", "밝게", "어둡게"},
               themeChoice,
               idx -> {
                 host.prefs.edit().putInt("theme", idx).apply();
@@ -445,8 +400,8 @@ final class SettingsUi {
 
           addSwitchRow(
               displayCard,
-              "별점순으로 묶어 표시",
-              "서재를 별점 구간별로 나눠 보여 줍니다",
+              "별점별 묶기",
+              "별점 구간별로 나눠 보기",
               host.groupByRating(),
               on -> {
                 host.prefs.edit().putBoolean("groupByRating", on).apply();
@@ -456,8 +411,8 @@ final class SettingsUi {
 
           addSwitchRow(
               displayCard,
-              "책 이름만 깔끔하게 표시",
-              "앞뒤 [문구]와 파일 표기를 숨깁니다",
+              "제목 태그 숨기기",
+              "[문구]와 파일 표기 숨김",
               host.prefs.getBoolean("hideVolumeTags", true),
               on -> {
                 host.prefs.edit().putBoolean("hideVolumeTags", on).apply();
@@ -466,8 +421,8 @@ final class SettingsUi {
 
           addSwitchRow(
               displayCard,
-              "책장 작품 수 표시",
-              "상단 필터 옆에 작품 수를 함께 표시합니다",
+              "작품 수 표시",
+              "책장 옆에 개수 표시",
               host.showShelfCount(),
               on -> {
                 host.prefs.edit().putBoolean("showShelfCount", on).apply();
@@ -476,8 +431,8 @@ final class SettingsUi {
 
           addSwitchRow(
               displayCard,
-              "이어 읽기 플로팅 버튼",
-              "하단에 최근 읽던 책 바로가기 버튼을 띄웁니다",
+              "이어 읽기 버튼",
+              "하단에 최근 책 바로가기",
               host.showFloatingResume(),
               on -> {
                 host.prefs.edit().putBoolean("showFloatingResume", on).apply();
@@ -487,32 +442,30 @@ final class SettingsUi {
 
           addSwitchRow(
               displayCard,
-              "1권만 받아도 구름 채우기",
-              "끄면 전권 보관 시에만 채움",
+              "1권만 받아도 구름 채움",
+              "끄면 전권 보관 시 채움",
               host.cloudFillOnAny(),
               on -> {
                 host.prefs.edit().putBoolean("cloudFillOnAny", on).apply();
                 host.settingsDirty = true;
               });
 
-          // ── 3. 저장 공간 ──
-          LinearLayout storageCard = section(content, "저장 공간");
+          // ── 2. 저장공간 ──
+          LinearLayout storageCard = section(content, "저장공간");
 
           long[] remoteUsage = RemoteBooks.usage(host);
           String storageBadge =
               remoteUsage[1] > 0 ? RemoteBooks.formatSize(remoteUsage[1]) : "비어 있음";
           String storageSub =
-              remoteUsage[0] > 0
-                  ? "휴대폰에 받아 둔 원격 책 " + remoteUsage[0] + "개 파일 관리"
-                  : "PC·PikPak에서 받아 둔 오프라인 책을 관리합니다";
-          addActionRow(storageCard, "원격 보관함 관리", storageSub, storageBadge, host::remoteStorage);
+              remoteUsage[0] > 0 ? "보관 중인 파일 " + remoteUsage[0] + "개" : "받아 둔 원격 책 관리";
+          addActionRow(storageCard, "원격 보관함", storageSub, storageBadge, host::remoteStorage);
 
           long tempBytes = tempCacheBytes();
           String tempBadge = tempBytes > 0 ? RemoteBooks.formatSize(tempBytes) : "비어 있음";
           addActionRow(
               storageCard,
               "임시 파일 정리",
-              "스트리밍·압축 임시 파일만 비웁니다 (저장본·표지 유지)",
+              "스트리밍·압축 캐시 삭제",
               tempBadge,
               () -> {
                 long curBytes = tempCacheBytes();
@@ -549,7 +502,7 @@ final class SettingsUi {
           addActionRow(
               storageCard,
               "표지 캐시 삭제",
-              "서재 표지 썸네일을 모두 지웁니다 (새로고침 시 다시 생성)",
+              "서재 썸네일 초기화",
               coverBadge,
               () -> {
                 long curBytes = coverCacheBytes();
@@ -586,12 +539,96 @@ final class SettingsUi {
                     .show();
               });
 
+          // ── 3. 폴더 및 서재 ──
+          LinearLayout folderCard = section(content, "폴더 및 서재");
+
+          List<Library.Source> remoteSrcs =
+              host.db != null ? host.db.remoteSources() : Collections.emptyList();
+          int activeRemote = 0, cachedOnlyRemote = 0;
+          for (Library.Source s : remoteSrcs) {
+            int m = host.sourceMode(s.id, s.url);
+            if (m == Main.SOURCE_ON) activeRemote++;
+            else if (m == Main.SOURCE_CACHED_ONLY) cachedOnlyRemote++;
+          }
+          String remoteBadge;
+          String remoteSub;
+          if (remoteSrcs.isEmpty()) {
+            remoteBadge = "없음";
+            remoteSub = "PC · PikPak 연결 관리";
+          } else {
+            remoteBadge = activeRemote + "/" + remoteSrcs.size() + " 켜짐";
+            remoteSub =
+                cachedOnlyRemote > 0
+                    ? "보관본만 " + cachedOnlyRemote + "개 · 폴더별 모드 관리"
+                    : "PC · PikPak 모드 · 비밀번호";
+          }
+          addActionRow(
+              folderCard, "원격 폴더", remoteSub, remoteBadge, host::openRemoteSourcesSettings);
+
+          addActionRow(
+              folderCard, "폴더 · 파일 추가", "기기 · 공유 · PC · PikPak", null, host::addMenu);
+
+          addActionRow(
+              folderCard,
+              "서재 새로고침",
+              "새 책과 표지 확인",
+              null,
+              () -> {
+                host.closeSettings();
+                host.refreshSources(false);
+              });
+
+          String shelfName = host.shelf.isEmpty() ? "전체 책장" : host.shelf;
+          addActionRow(folderCard, "책장 관리", "책장 추가 · 이름 변경", shelfName, host::shelves);
+
+          addActionRow(
+              folderCard,
+              "작품 합치기",
+              "나뉜 작품을 하나로 병합",
+              null,
+              () -> {
+                if (host.groups.size() < 2) {
+                  host.toast("합칠 다른 작품이 없습니다.");
+                  return;
+                }
+                host.closeSettings();
+                host.showMultiMergeDialog(null);
+              });
+
+          addSegmentRow(
+              folderCard,
+              "등록 시 표지",
+              "새 작품의 메인 표지 기준",
+              new String[] {"첫 권", "최신 권", "랜덤"},
+              host.defaultCoverMode(),
+              host::setDefaultCoverMode);
+
+          addActionRow(
+              folderCard,
+              "전체 표지 바꾸기",
+              "현재 서재 전체에 일괄 적용",
+              null,
+              () -> {
+                String[] modes = {"첫 권으로", "최신 권으로", "랜덤으로"};
+                host.choices(
+                    "전체 표지 바꾸기",
+                    modes,
+                    idx -> {
+                      int changed = host.applyAllSeriesCovers(idx);
+                      if (changed <= 0) {
+                        host.toast("바꿀 작품이 없습니다.");
+                      } else {
+                        host.toast(changed + "개 작품 표지를 " + modes[idx] + " 바꿨습니다.");
+                      }
+                    });
+              });
+
           // ── 4. 앱 정보 ──
           LinearLayout appCard = section(content, "앱 정보");
           addActionRow(
               appCard,
-              "앱 업데이트 확인",
-              "GitHub 최신 정식 버전을 확인하고 설치합니다",
+              "앱 업데이트",
+              "최신 버전 확인 및 설치",
               appVersionLabel(),
               () -> {
                 if (host.updates != null) host.updates.check(true);

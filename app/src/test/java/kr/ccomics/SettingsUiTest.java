@@ -75,14 +75,22 @@ public class SettingsUiTest {
 
       List<String> texts = new ArrayList<>();
       collectTexts(host.settingsOverlay, texts);
-      assertTrue(texts.contains("폴더 및 서재"));
-      assertTrue(texts.contains("화면 표시"));
-      assertTrue(texts.contains("저장 공간"));
-      assertTrue(texts.contains("앱 정보"));
+      assertTrue(texts.contains("설정"));
+      int idxDisplay = texts.indexOf("화면 표시");
+      int idxStorage = texts.indexOf("저장공간");
+      int idxFolder = texts.indexOf("폴더 및 서재");
+      int idxApp = texts.indexOf("앱 정보");
+      assertTrue(idxDisplay >= 0);
+      assertTrue(idxStorage > idxDisplay);
+      assertTrue(idxFolder > idxStorage);
+      assertTrue(idxApp > idxFolder);
       assertTrue(texts.contains("2/2 켜짐"));
+      assertTrue(texts.contains("작품 합치기"));
+      assertTrue(texts.contains("등록 시 표지"));
+      assertTrue(texts.contains("전체 표지 바꾸기"));
 
       // 스위치 조작 시 설정 화면이 닫히지 않고 즉시 설정이 반영된다.
-      Switch ratingSw = findSwitch(host.settingsOverlay, "별점순으로 묶어 표시");
+      Switch ratingSw = findSwitch(host.settingsOverlay, "별점별 묶기");
       assertNotNull(ratingSw);
       boolean before = host.groupByRating();
       ratingSw.performClick();
@@ -90,7 +98,7 @@ public class SettingsUiTest {
       assertEquals(Main.SETTINGS_LIBRARY, host.settingsPage);
       assertTrue(host.settingsDirty);
 
-      Switch cloudSw = findSwitch(host.settingsOverlay, "1권만 받아도 구름 채우기");
+      Switch cloudSw = findSwitch(host.settingsOverlay, "1권만 받아도 구름 채움");
       assertNotNull(cloudSw);
       assertTrue(host.cloudFillOnAny());
       cloudSw.performClick();
@@ -287,6 +295,99 @@ public class SettingsUiTest {
       coverDummy.delete();
     } finally {
       WebDav.Cache.clear(host);
+    }
+  }
+
+  private static View findContentDesc(View v, String desc) {
+    if (desc.equals(String.valueOf(v.getContentDescription()))) return v;
+    if (v instanceof ViewGroup) {
+      ViewGroup vg = (ViewGroup) v;
+      for (int i = 0; i < vg.getChildCount(); i++) {
+        View found = findContentDesc(vg.getChildAt(i), desc);
+        if (found != null) return found;
+      }
+    }
+    return null;
+  }
+
+  @Test
+  public void topBarSettingsIconOpensSettingsDirectlyAndCoverRulesWork() throws Exception {
+    Main host = Robolectric.buildActivity(Main.class).get();
+    host.prefs = host.getSharedPreferences("options", 0);
+    host.prefs.edit().clear().apply();
+    host.frame = new FrameLayout(host);
+    host.setContentView(host.frame);
+    host.theme();
+    try (Library lib = new Library(host)) {
+      host.db = lib;
+      lib.exec("INSERT INTO sources(id,url,user,secret) VALUES(1,'content://local/comics','','')");
+      lib.exec(
+          "INSERT INTO books(id,source,url,title,series,grp,size,changed,seen,pages) VALUES"
+              + "(1,1,'c://op1','원피스 1권','원피스','series:op',100,1,1,10),"
+              + "(2,1,'c://op2','원피스 2권','원피스','series:op',100,1,1,10),"
+              + "(3,1,'c://op3','원피스 3권','원피스','series:op',100,1,1,10),"
+              + "(4,1,'c://sd1','슬램덩크 1권','슬램덩크','series:sd',100,1,1,10),"
+              + "(5,1,'c://sd2','슬램덩크 2권','슬램덩크','series:sd',100,1,1,10),"
+              + "(6,1,'c://sd3','슬램덩크 3권','슬램덩크','series:sd',100,1,1,10)");
+      host.books = lib.books();
+      host.groups = new LinkedHashMap<>();
+      for (Library.Book b : host.books) {
+        host.groups.computeIfAbsent(b.grp, k -> new ArrayList<>()).add(b);
+      }
+      host.ensureEntries();
+      host.renderLibrary();
+
+      // 우측 상단에 점 세 개(더보기)가 아니라 설정 아이콘이 있고, 누르면 바로 설정 화면으로 열린다.
+      assertNull(findContentDesc(host.frame, "더보기"));
+      View settingsBtn = findContentDesc(host.frame, "설정");
+      assertNotNull(settingsBtn);
+      assertTrue(settingsBtn instanceof ToolsIcon);
+      assertEquals("settings", ((ToolsIcon) settingsBtn).symbol);
+
+      settingsBtn.performClick();
+      assertEquals(Main.SETTINGS_LIBRARY, host.settingsPage);
+      assertNotNull(host.settingsOverlay);
+
+      // 등록 시 표지 세그먼트(첫 권 / 최신 권 / 랜덤) 전환이 즉시 저장된다.
+      assertEquals(Library.COVER_FIRST, host.defaultCoverMode());
+      TextView latestSeg = findText(host.settingsOverlay, "최신 권");
+      assertNotNull(latestSeg);
+      latestSeg.performClick();
+      assertEquals(Library.COVER_LATEST, host.defaultCoverMode());
+      assertEquals(Library.COVER_LATEST, Library.defaultCoverMode(host));
+
+      // 신규 시리즈 등록 시 '최신 권' 설정이 새 시리즈에만 적용되고 기존 시리즈는 유지된다.
+      Set<String> existing = new HashSet<>(Arrays.asList("series:op", "series:sd"));
+      lib.exec(
+          "INSERT INTO books(id,source,url,title,series,grp,size,changed,seen,pages) VALUES"
+              + "(7,1,'c://hh1','헌터 1권','헌터','series:hh',100,1,1,10),"
+              + "(8,1,'c://hh2','헌터 2권','헌터','series:hh',100,1,1,10)");
+      assertEquals(1, lib.applyDefaultCoversToNewGroups(existing, new Random(7)));
+      assertTrue(lib.get(8).rep);
+      assertFalse(lib.get(7).rep);
+      assertFalse(lib.get(3).rep);
+
+      // 전체 표지 바꾸기: 최신 권 -> 첫 권 -> 랜덤 순서로 일괄 변경 검증
+      host.books = lib.books();
+      host.groups.clear();
+      for (Library.Book b : host.books) {
+        host.groups.computeIfAbsent(b.grp, k -> new ArrayList<>()).add(b);
+      }
+      assertEquals(3, host.applyAllSeriesCovers(Library.COVER_LATEST));
+      assertEquals(3L, host.entries.get("series:op").rep.id);
+      assertEquals(6L, host.entries.get("series:sd").rep.id);
+      assertEquals(8L, host.entries.get("series:hh").rep.id);
+
+      assertEquals(3, host.applyAllSeriesCovers(Library.COVER_FIRST));
+      assertEquals(1L, host.entries.get("series:op").rep.id);
+      assertEquals(4L, host.entries.get("series:sd").rep.id);
+      assertEquals(7L, host.entries.get("series:hh").rep.id);
+
+      assertEquals(3, host.applyAllSeriesCovers(Library.COVER_RANDOM));
+      // 2권 이상 시리즈는 랜덤 일괄 변경 시 직전 대표 권(1, 4, 7)과 다른 권으로 바뀐다.
+      assertNotEquals(1L, host.entries.get("series:op").rep.id);
+      assertNotEquals(4L, host.entries.get("series:sd").rep.id);
+      assertNotEquals(7L, host.entries.get("series:hh").rep.id);
     }
   }
 }
