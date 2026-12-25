@@ -1355,4 +1355,79 @@ public class ReaderFrameTest {
     assertEquals("1p", host.readerInfoSingleBadge.getText().toString());
     assertEquals("0.png", host.readerInfoSingleName.getText().toString());
   }
+
+  @Test
+  public void seekToBackInDualModeScansAroundTargetWithoutSpreadFlicker() throws Exception {
+    File file = new File(host.getCacheDir(), "wide-seek-flicker.zip");
+    java.util.Set<Integer> widePages =
+        new java.util.HashSet<>(java.util.Arrays.asList(3, 6, 9, 12, 15, 22, 28));
+    byte[] portrait = pngBytes(100, 160, Color.GRAY);
+    byte[] landscape = pngBytes(240, 160, Color.BLUE);
+    try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(file))) {
+      for (int i = 0; i < 42; i++) {
+        out.putNextEntry(new ZipEntry(String.format(java.util.Locale.US, "%03d.png", i + 1)));
+        out.write(widePages.contains(i) ? landscape : portrait);
+        out.closeEntry();
+      }
+    }
+    Library.Book book = host.db.get(1);
+    book.changed = 987654L;
+    book.size = file.length();
+    book.page = 0;
+    Archive archive = new Archive(host, Uri.fromFile(file).toString(), null);
+    Reader r = new Reader(host, archive, book);
+    try {
+      r.solo = false;
+      r.mode = 2; // 두 페이지 보기
+      r.rtl = true;
+      host.reader = r;
+      r.seek(34);
+
+      int[] lastSpread = r.spread(34);
+      assertArrayEquals(new int[] {34, 35}, lastSpread);
+      int flips = 0;
+
+      r.inspectGeometry();
+      long deadline = System.currentTimeMillis() + 5000L;
+      while ((r.checking || r.nextGeometryBatch(34) != null)
+          && System.currentTimeMillis() < deadline) {
+        Thread.sleep(10);
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+        int[] cur = r.spread(34);
+        if (!java.util.Arrays.equals(lastSpread, cur)) {
+          flips++;
+          lastSpread = cur;
+        }
+      }
+      org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+      int[] finalSpread = r.spread(34);
+      if (!java.util.Arrays.equals(lastSpread, finalSpread)) flips++;
+
+      // 직전 양면 페이지(28)가 확정되며 [34, 35] -> [33, 34]로 정확히 1회만 전환되고 중간 깜빡임이 없다.
+      assertFalse(r.checking);
+      assertArrayEquals(new int[] {33, 34}, finalSpread);
+      assertEquals(1, flips);
+      // 현재 페이지 짝짓기에 무관한 앞쪽 구간(0쪽)은 굳이 스캔하지 않는다.
+      assertFalse(r.inspected.get(0));
+      assertTrue(r.landscape.get(28));
+    } finally {
+      r.close();
+      r.io.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS);
+      host.reader = null;
+    }
+
+    // 닫은 뒤 다시 열면 검사 이력(inspected)과 양면 위치(landscape)가 복원되어 즉시 확정된다.
+    Archive archive2 = new Archive(host, Uri.fromFile(file).toString(), null);
+    Reader r2 = new Reader(host, archive2, book);
+    try {
+      r2.solo = false;
+      r2.mode = 2;
+      r2.seek(34);
+      assertArrayEquals(new int[] {33, 34}, r2.spread(34));
+      assertNull(r2.nextGeometryBatch(34));
+    } finally {
+      r2.close();
+      r2.io.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS);
+    }
+  }
 }

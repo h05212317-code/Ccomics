@@ -86,9 +86,10 @@ final class Reader extends View {
   boolean leavesReady, waitingToCommit;
   final PageWindow<Bitmap> window = new PageWindow<>();
   final BitSet deferredLandscape = new BitSet();
+  final BitSet inspected = new BitSet();
   BitSet landscape = new BitSet();
   int checked;
-  boolean checking;
+  boolean checking, geometryDirty;
   final String geometryKey;
   long touchStart;
   float peakTravel;
@@ -96,41 +97,141 @@ final class Reader extends View {
   boolean edgeLongPressArmed;
   float edgeLongPressX;
 
+  BitSet knownLandscape() {
+    if (deferredLandscape.isEmpty()) return landscape;
+    BitSet known = (BitSet) landscape.clone();
+    known.or(deferredLandscape);
+    return known;
+  }
+
+  /** 두 페이지 보기에서 at 페이지의 짝짓기가 전체 스캔 결과와 동일하게 확정되었는지 판별한다. */
+  boolean isSpreadGeometryReady(int at, BitSet known) {
+    int total = count();
+    if (total <= 0 || checked >= total) return true;
+    int cur = Math.max(0, Math.min(total - 1, at));
+    if (!inspected.get(cur)) return false;
+    if (known.get(cur)) return true;
+    int floor = solo ? 1 : 0;
+    if (cur < floor) return true;
+    int start = floor;
+    for (int i = cur - 1; i >= floor; i--) {
+      if (!inspected.get(i)) return false;
+      if (known.get(i)) {
+        start = i + 1;
+        break;
+      }
+    }
+    int first = start + (cur - start) / 2 * 2;
+    return first + 1 >= total || inspected.get(first + 1);
+  }
+
+  /** 현재 페이지 짝짓기 확정에 필요한 역방향 구간을 최우선으로 최대 8장씩 고른다. */
+  int[] nextGeometryBatch(int at) {
+    int total = count();
+    if (total <= 0 || checked >= total) return null;
+    int cur = Math.max(0, Math.min(total - 1, at));
+    BitSet known = knownLandscape();
+    int floor = solo ? 1 : 0;
+    int[] batch = new int[8];
+    int n = 0;
+
+    if (!inspected.get(cur)) batch[n++] = cur;
+    if (n < 8 && cur + 1 < total && !inspected.get(cur + 1)) batch[n++] = cur + 1;
+    if (n < 8 && cur >= floor && !known.get(cur)) {
+      for (int i = cur - 1; i >= floor && n < 8; i--) {
+        if (inspected.get(i)) {
+          if (known.get(i)) break;
+        } else {
+          batch[n++] = i;
+        }
+      }
+    }
+    if (n > 0) return Arrays.copyOf(batch, n);
+
+    int aheadEnd = Math.min(total - 1, cur + 7);
+    for (int i = cur + 2; i <= aheadEnd && n < 8; i++) {
+      if (!inspected.get(i)) batch[n++] = i;
+    }
+    if (n > 0) return Arrays.copyOf(batch, n);
+
+    int[] curSpread = Order.spreadWithWidePages(cur, total, true, solo, known);
+    int prev = curSpread[0] - 1;
+    if (prev >= 0) {
+      if (!inspected.get(prev)) batch[n++] = prev;
+      if (n < 8 && prev >= floor && !known.get(prev)) {
+        for (int i = prev - 1; i >= floor && n < 8; i--) {
+          if (inspected.get(i)) {
+            if (known.get(i)) break;
+          } else {
+            batch[n++] = i;
+          }
+        }
+      }
+    }
+    return n > 0 ? Arrays.copyOf(batch, n) : null;
+  }
+
+  void saveGeometry() {
+    if (!geometryDirty) return;
+    geometryDirty = false;
+    BitSet known = knownLandscape();
+    host.prefs
+        .edit()
+        .putInt(geometryKey + "-n", checked)
+        .putString(geometryKey, android.util.Base64.encodeToString(known.toByteArray(), 2))
+        .putString(
+            geometryKey + "-i", android.util.Base64.encodeToString(inspected.toByteArray(), 2))
+        .apply();
+  }
+
+  /** 현재 페이지 짝짓기가 완전히 확정된 시점에만 보류 중인 양면 정보를 1회 일괄 반영한다. */
+  boolean flushDeferredLandscape(boolean requestRedraw) {
+    if (target >= 0 || deferredLandscape.isEmpty()) return false;
+    BitSet known = knownLandscape();
+    if (!isSpreadGeometryReady(page, known)) return false;
+    boolean wasWide = landscape.get(page);
+    int[] beforeSpread = spread(page);
+    landscape.or(deferredLandscape);
+    deferredLandscape.clear();
+    boolean changed =
+        wasWide != landscape.get(page) || !Arrays.equals(beforeSpread, spread(page));
+    if (changed) {
+      host.readerStatus();
+      if (requestRedraw) invalidate();
+    }
+    return changed;
+  }
+
   void inspectGeometry() {
-    if (closed || checking || target >= 0 || !dual() || checked >= count() || checked > page + 7)
+    if (closed || checking || target >= 0 || !dual() || checked >= count()) return;
+    final int[] batch = nextGeometryBatch(page);
+    if (batch == null) {
+      saveGeometry();
       return;
+    }
     checking = true;
-    final int start = checked, end = Math.min(count(), start + 8);
     submitIo(
         3,
         () -> {
           BitSet found = new BitSet();
-          for (int i = start; i < end; i++) {
+          for (int i : batch) {
             if (closed) return;
             try {
               if (archive.landscape(i)) found.set(i);
             } catch (Exception ignored) {
             }
           }
-          post(
+          host.handler.post(
               () -> {
                 if (closed) return;
                 checking = false;
-                checked = end;
-                if (target >= 0) deferredLandscape.or(found);
-                else landscape.or(found);
-                BitSet known = (BitSet) landscape.clone();
-                known.or(deferredLandscape);
-                host.prefs
-                    .edit()
-                    .putInt(geometryKey + "-n", checked)
-                    .putString(
-                        geometryKey, android.util.Base64.encodeToString(known.toByteArray(), 2))
-                    .apply();
-                if (!found.isEmpty() && target < 0) {
-                  host.readerStatus();
-                }
-                invalidate();
+                for (int i : batch) inspected.set(i);
+                checked = Math.max(checked, Math.min(count(), inspected.nextClearBit(0)));
+                if (!found.isEmpty()) deferredLandscape.or(found);
+                geometryDirty = true;
+                flushDeferredLandscape(true);
+                if (nextGeometryBatch(page) != null) inspectGeometry();
+                else saveGeometry();
               });
         });
   }
@@ -146,6 +247,12 @@ final class Reader extends View {
     readSettings();
     geometryKey = "geometry-" + b.id + "-" + b.changed + "-" + b.size;
     checked = host.prefs.getInt(geometryKey + "-n", 0);
+    if (checked > 0) inspected.set(0, Math.min(count(), checked));
+    String savedInspected = host.prefs.getString(geometryKey + "-i", null);
+    if (savedInspected != null && !savedInspected.isEmpty()) {
+      inspected.or(BitSet.valueOf(android.util.Base64.decode(savedInspected, 2)));
+      checked = Math.max(checked, Math.min(count(), inspected.nextClearBit(0)));
+    }
     landscape =
         BitSet.valueOf(android.util.Base64.decode(host.prefs.getString(geometryKey, ""), 2));
     setLayerType(View.LAYER_TYPE_HARDWARE, null);
@@ -393,6 +500,7 @@ final class Reader extends View {
     page = Math.max(0, Math.min(count() - 1, p));
     scrollY = 0;
     resetZoom();
+    flushDeferredLandscape(false);
     save();
     invalidate();
   }
@@ -1090,11 +1198,7 @@ final class Reader extends View {
     }
     target = -1;
     waitingToCommit = false;
-    if (!deferredLandscape.isEmpty()) {
-      landscape.or(deferredLandscape);
-      deferredLandscape.clear();
-      host.readerStatus();
-    }
+    flushDeferredLandscape(false);
     progress = 0;
     animator = null;
     clearLeaves();
@@ -1109,11 +1213,7 @@ final class Reader extends View {
     }
     target = -1;
     waitingToCommit = false;
-    if (!deferredLandscape.isEmpty()) {
-      landscape.or(deferredLandscape);
-      deferredLandscape.clear();
-      host.readerStatus();
-    }
+    flushDeferredLandscape(false);
     progress = 0;
     clearLeaves();
     invalidate();
@@ -1125,6 +1225,7 @@ final class Reader extends View {
       attrs.screenBrightness = previousWindowBrightness;
       host.getWindow().setAttributes(attrs);
     }
+    saveGeometry();
     storeScroll();
     closed = true;
     cancelEdgeLongPress();
