@@ -820,6 +820,7 @@ final class Library extends SQLiteOpenHelper {
     }
     batch.flush();
     exec("UPDATE books SET missing=1 WHERE source=? AND seen<>?", source, token);
+    assignCustomOrderToNewGroups(preExistingGroups);
     applyDefaultCoversToNewGroups(preExistingGroups, new Random());
     notice.changed();
     SharedPreferences rules = ctx.getSharedPreferences("options", 0);
@@ -865,6 +866,7 @@ final class Library extends SQLiteOpenHelper {
       }
     }
     reconcileMoved(source, pending);
+    assignCustomOrderToNewGroups(preExistingGroups);
     applyDefaultCoversToNewGroups(preExistingGroups, new Random());
     if (isWebDav) purgeMissingRemoteCaches(source);
     rules.edit().putInt(rulesKey, RULES).apply();
@@ -1039,6 +1041,98 @@ final class Library extends SQLiteOpenHelper {
     } finally {
       database.endTransaction();
     }
+  }
+
+  /**
+   * 사용자 정의 정렬을 사용 중이거나 이미 사용자 정의 순서를 저장해 둔 상태에서
+   * 새로 들어온 작품 그룹에 메인 서랍 맨 뒤 순번을 차례대로 부여한다.
+   * 기존 작품 중 아직 순번이 0인 항목이 있으면 현재 표시 순서 그대로 먼저 순번을 확정해
+   * 기존 배치가 흔들리지 않게 한 뒤 새 작품을 그 뒤에 붙인다.
+   */
+  int assignCustomOrderToNewGroups(Set<String> preExistingGroups) {
+    SharedPreferences prefs = ctx.getSharedPreferences("options", 0);
+    boolean customSort = prefs.getInt("sort", Main.SORT_TITLE) == Main.SORT_CUSTOM;
+    boolean customDesc = customSort && prefs.getBoolean("sortDesc", false);
+    boolean hideTags = prefs.getBoolean("hideVolumeTags", true);
+    Map<String, List<Book>> byGroup = new LinkedHashMap<>();
+    for (Book b : books()) {
+      byGroup.computeIfAbsent(b.grp, k -> new ArrayList<>()).add(b);
+    }
+    if (byGroup.isEmpty()) return 0;
+
+    int maxOrder = 0;
+    try (Cursor c =
+        getReadableDatabase().rawQuery("SELECT coalesce(max(customOrder),0) FROM books", null)) {
+      if (c.moveToFirst()) maxOrder = c.getInt(0);
+    }
+    if (!customSort && maxOrder <= 0) return 0;
+
+    List<String> existingUnordered = new ArrayList<>();
+    List<String> added = new ArrayList<>();
+    Map<String, String> titles = new HashMap<>(byGroup.size() * 2);
+    for (Map.Entry<String, List<Book>> e : byGroup.entrySet()) {
+      String grp = e.getKey();
+      List<Book> list = e.getValue();
+      int grpOrder = 0;
+      for (Book b : list) {
+        if (b.customOrder > grpOrder) grpOrder = b.customOrder;
+      }
+      if (grpOrder > 0) continue;
+      titles.put(grp, Order.bestSeriesTitle(list, hideTags));
+      if (preExistingGroups != null && preExistingGroups.contains(grp)) {
+        existingUnordered.add(grp);
+      } else {
+        added.add(grp);
+      }
+    }
+    if (added.isEmpty()) return 0;
+
+    Comparator<String> byTitle =
+        (a, b) -> {
+          int d = Order.natural(titles.getOrDefault(a, ""), titles.getOrDefault(b, ""));
+          return d != 0 ? d : a.compareTo(b);
+        };
+    existingUnordered.sort(byTitle);
+    added.sort(byTitle);
+
+    SQLiteDatabase database = getWritableDatabase();
+    database.beginTransactionNonExclusive();
+    try {
+      SQLiteStatement updateGrp =
+          database.compileStatement("UPDATE books SET customOrder=? WHERE grp=?");
+      try {
+        for (String grp : existingUnordered) {
+          int slot = ++maxOrder;
+          updateGrp.bindLong(1, slot);
+          updateGrp.bindString(2, grp);
+          updateGrp.executeUpdateDelete();
+        }
+        if (customDesc) {
+          int shift = added.size();
+          database.execSQL(
+              "UPDATE books SET customOrder=customOrder+? WHERE customOrder>0",
+              new Object[] {shift});
+          for (int i = 0; i < shift; i++) {
+            updateGrp.bindLong(1, shift - i);
+            updateGrp.bindString(2, added.get(i));
+            updateGrp.executeUpdateDelete();
+          }
+        } else {
+          for (String grp : added) {
+            int slot = ++maxOrder;
+            updateGrp.bindLong(1, slot);
+            updateGrp.bindString(2, grp);
+            updateGrp.executeUpdateDelete();
+          }
+        }
+      } finally {
+        updateGrp.close();
+      }
+      database.setTransactionSuccessful();
+    } finally {
+      database.endTransaction();
+    }
+    return added.size();
   }
 
   void applyComicInfo(Book b, Archive a) {
@@ -1374,7 +1468,18 @@ final class Library extends SQLiteOpenHelper {
         if (manual == 0 && (!group.equals(oldGroup) || !series.equals(c.getString(6)))) {
           copySeriesOptions(oldGroup, group);
           int rating = Math.max(curRating, groupRating(group));
-          exec("UPDATE books SET grp=?,series=?,rating=? WHERE id=?", group, series, rating, id);
+          int nextOrder = !group.equals(oldGroup) ? groupCustomOrder(group) : 0;
+          if (nextOrder > 0) {
+            exec(
+                "UPDATE books SET grp=?,series=?,rating=?,customOrder=? WHERE id=?",
+                group,
+                series,
+                rating,
+                nextOrder,
+                id);
+          } else {
+            exec("UPDATE books SET grp=?,series=?,rating=? WHERE id=?", group, series, rating, id);
+          }
         }
         if (c.getInt(7) == -1) exec("UPDATE books SET manualGroup=? WHERE id=?", manual, id);
         boolean timeChanged =

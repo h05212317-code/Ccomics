@@ -2942,11 +2942,13 @@ public final class Main extends Activity {
   }
 
   void persistSectionCustomOrder(StarSection sec) {
-    // 아직 customOrder가 0인 작품이 있으면 전체 시리즈에 1..N 기본 슬롯을 먼저 부여한다.
+    // 아직 customOrder가 0이거나 중복된 슬롯이 있으면 전체 시리즈에 1..N 고유 슬롯을 먼저 부여한다.
     List<SeriesEntry> all = new ArrayList<>(entries.values());
     boolean needsInit = false;
+    Set<Integer> seenOrders = new HashSet<>(all.size() * 2);
     for (int i = 0; i < all.size(); i++) {
-      if (all.get(i).customOrder <= 0) {
+      int order = all.get(i).customOrder;
+      if (order <= 0 || !seenOrders.add(order)) {
         needsInit = true;
         break;
       }
@@ -5117,6 +5119,7 @@ public final class Main extends Activity {
             : destBooks.get(0).series;
     String destShelf = destBooks.get(0).shelf == null ? "" : destBooks.get(0).shelf;
     int mergedRating = groupRating(destGrp);
+    int mergedCustomOrder = db.groupCustomOrder(destGrp);
     List<String> others = new ArrayList<>();
     for (String g : sourceGroups) {
       if (g != null && !g.equals(destGrp) && groups.containsKey(g)) {
@@ -5129,18 +5132,20 @@ public final class Main extends Activity {
     sql.beginTransactionNonExclusive();
     try {
       db.exec(
-          "UPDATE books SET manualGroup=1,series=?,rating=? WHERE grp=?",
+          "UPDATE books SET manualGroup=1,series=?,rating=?,customOrder=? WHERE grp=?",
           destSeries,
           mergedRating,
+          mergedCustomOrder,
           destGrp);
       for (String fromGrp : others) {
         db.exec(
-            "UPDATE books SET manualGroup=1,grp=?,series=?,comicSeries='',shelf=CASE WHEN ?!='' THEN ? ELSE shelf END,rating=?,rep=0 WHERE grp=?",
+            "UPDATE books SET manualGroup=1,grp=?,series=?,comicSeries='',shelf=CASE WHEN ?!='' THEN ? ELSE shelf END,rating=?,customOrder=?,rep=0 WHERE grp=?",
             destGrp,
             destSeries,
             destShelf,
             destShelf,
             mergedRating,
+            mergedCustomOrder,
             fromGrp);
       }
       sql.setTransactionSuccessful();
