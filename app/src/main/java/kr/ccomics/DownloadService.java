@@ -3,6 +3,9 @@ package kr.ccomics;
 import android.app.*;
 import android.content.*;
 import android.content.pm.ServiceInfo;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.*;
 import androidx.core.content.ContextCompat;
 import java.io.InterruptedIOException;
@@ -30,6 +33,73 @@ public final class DownloadService extends Service {
   static volatile int testConcurrentOverride = 0;
   /** 일시적 스트림·연결 오류로 실패한 항목을 대기열 뒤에서 1회 자동 재시도하기 전 짧은 휴식 시간. */
   static volatile long autoRetryCooldownMs = 1500L;
+
+  static final String PREF_WIFI_ONLY = "wifiOnlyMode";
+  static final String PREF_AUTO_RESUME_NETWORK = "autoResumeNetwork";
+  static final String PREF_AUTO_PREFETCH_NEXT = "autoPrefetchNextVolume";
+
+  /** 현재 뷰어에서 열려 있는 원격 책 주소(보관함 용량 상한 자동 정리에서 보호). */
+  static volatile String activeReaderOuterUrl = "";
+  /** 단위 테스트에서 네트워크 연결·Wi-Fi 상태를 결정적으로 시뮬레이션하기 위한 훅(운영은 null). */
+  static volatile Boolean testConnectedOverride = null;
+  static volatile Boolean testWifiOverride = null;
+
+  static boolean isWifiOnlyEnabled(Context ctx) {
+    return ctx != null && ctx.getSharedPreferences("options", 0).getBoolean(PREF_WIFI_ONLY, false);
+  }
+
+  static boolean isAutoResumeEnabled(Context ctx) {
+    return ctx != null
+        && ctx.getSharedPreferences("options", 0).getBoolean(PREF_AUTO_RESUME_NETWORK, false);
+  }
+
+  static boolean isAutoPrefetchNextEnabled(Context ctx) {
+    return ctx != null
+        && ctx.getSharedPreferences("options", 0).getBoolean(PREF_AUTO_PREFETCH_NEXT, false);
+  }
+
+  static boolean isNetworkConnected(Context ctx) {
+    Boolean ov = testConnectedOverride;
+    if (ov != null) return ov;
+    if (ctx == null) return true;
+    try {
+      ConnectivityManager cm =
+          (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+      if (cm == null) return true;
+      Network net = cm.getActiveNetwork();
+      if (net == null) return false;
+      NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+      return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+    } catch (Exception ignored) {
+      return true;
+    }
+  }
+
+  static boolean isWifiOrUnmetered(Context ctx) {
+    Boolean ov = testWifiOverride;
+    if (ov != null) return ov;
+    if (ctx == null) return true;
+    try {
+      ConnectivityManager cm =
+          (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+      if (cm == null) return true;
+      Network net = cm.getActiveNetwork();
+      if (net == null) return false;
+      NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+      if (caps == null) return false;
+      return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+          || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+          || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+    } catch (Exception ignored) {
+      return true;
+    }
+  }
+
+  static boolean isNetworkReadyForDownload(Context ctx, boolean bypassWifiOnce) {
+    if (!isNetworkConnected(ctx)) return false;
+    if (!bypassWifiOnce && isWifiOnlyEnabled(ctx)) return isWifiOrUnmetered(ctx);
+    return true;
+  }
 
   static int maxConcurrentFor(Target t) {
     if (testConcurrentOverride > 0) return testConcurrentOverride;
@@ -262,6 +332,7 @@ public final class DownloadService extends Service {
     volatile long lastReportedDone;
     volatile boolean preempted;
     volatile boolean singleCancelled;
+    volatile boolean pausedForNetwork;
 
     ActiveSlot(Target target, ItemRecord record, RemoteBooks.Cancel cancel) {
       this.target = target;
@@ -284,6 +355,8 @@ public final class DownloadService extends Service {
     volatile boolean running = true;
     volatile boolean stopAll;
     volatile boolean batchMode;
+    volatile boolean bypassWifiOnly;
+    volatile boolean waitingForNetwork;
     volatile long openBookId;
     volatile String openBookOuterUrl = "";
     volatile int totalPlanned;
@@ -392,7 +465,11 @@ public final class DownloadService extends Service {
   private static volatile boolean pendingScanRefresh;
   private static volatile String pendingScanProblems = "";
 
+  private static ConnectivityManager.NetworkCallback networkCallback;
+  private static Context networkCallbackCtx;
+
   private PowerManager.WakeLock wakeLock;
+  private long wakeLockAcquiredAt;
 
   static void setListener(Listener l) {
     listener = l;
@@ -581,6 +658,169 @@ public final class DownloadService extends Service {
     String outer = RemoteBooks.outer(url);
     synchronized (LOCK) {
       return active != null && active.running && active.containsOuterLocked(outer);
+    }
+  }
+
+  static boolean isFileQueuedOrDownloading(String fileName) {
+    if (fileName == null || fileName.isEmpty()) return false;
+    String base = RemoteBooks.baseName(fileName);
+    synchronized (LOCK) {
+      Session cur = active;
+      if (cur == null || !cur.running) return false;
+      for (ActiveSlot slot : cur.activeSlots) {
+        if (base.equals(RemoteBooks.fileName(slot.target.url))) return true;
+      }
+      for (Target t : cur.queue) {
+        if (base.equals(RemoteBooks.fileName(t.url))) return true;
+      }
+      return false;
+    }
+  }
+
+  static boolean isWaitingForNetwork() {
+    synchronized (LOCK) {
+      return active != null && active.running && active.waitingForNetwork;
+    }
+  }
+
+  private static String networkWaitMessage(Context ctx, boolean bypassWifiOnce) {
+    if (!bypassWifiOnce && isWifiOnlyEnabled(ctx) && isNetworkConnected(ctx) && !isWifiOrUnmetered(ctx)) {
+      return "Wi-Fi 연결 대기 중…";
+    }
+    return "네트워크 복구 대기 중…";
+  }
+
+  private static void ensureNetworkMonitor(Context appCtx) {
+    if (appCtx == null) return;
+    if (!isAutoResumeEnabled(appCtx) && !isWifiOnlyEnabled(appCtx)) return;
+    synchronized (LOCK) {
+      if (networkCallback != null) return;
+      try {
+        ConnectivityManager cm =
+            (ConnectivityManager) appCtx.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) return;
+        ConnectivityManager.NetworkCallback cb =
+            new ConnectivityManager.NetworkCallback() {
+              @Override
+              public void onAvailable(Network network) {
+                onNetworkStateChanged(appCtx);
+              }
+
+              @Override
+              public void onLost(Network network) {
+                onNetworkStateChanged(appCtx);
+              }
+
+              @Override
+              public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                onNetworkStateChanged(appCtx);
+              }
+            };
+        cm.registerDefaultNetworkCallback(cb);
+        networkCallback = cb;
+        networkCallbackCtx = appCtx;
+      } catch (Exception ignored) {
+      }
+    }
+  }
+
+  private static void releaseNetworkMonitor() {
+    ConnectivityManager.NetworkCallback cb;
+    Context ctx;
+    synchronized (LOCK) {
+      cb = networkCallback;
+      ctx = networkCallbackCtx;
+      networkCallback = null;
+      networkCallbackCtx = null;
+    }
+    if (cb != null && ctx != null) {
+      try {
+        ConnectivityManager cm =
+            (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm != null) cm.unregisterNetworkCallback(cb);
+      } catch (Exception ignored) {
+      }
+    }
+  }
+
+  /** 네트워크 연결/Wi-Fi 전환 시 호출되어 자동 일시정지 또는 자동 재개를 수행한다. */
+  static void onNetworkStateChanged(Context ctx) {
+    if (ctx == null) return;
+    Context appCtx = ctx.getApplicationContext();
+    List<RemoteBooks.Cancel> toPause = Collections.emptyList();
+    String notifyBanner = null;
+    int notifySid = 0;
+    boolean resumed = false;
+    boolean paused = false;
+    synchronized (LOCK) {
+      Session cur = active;
+      if (cur == null || !cur.running || cur.stopAll) return;
+      boolean ready = isNetworkReadyForDownload(appCtx, cur.bypassWifiOnly);
+      if (cur.waitingForNetwork) {
+        if (ready) {
+          cur.waitingForNetwork = false;
+          for (Target t : cur.queue) {
+            WebDav.forgetDirect(t.outerUrl());
+            ItemRecord rec = cur.recordByOuter.get(t.outerUrl());
+            if (rec != null) {
+              rec.autoRetries = 0;
+              rec.retryNotBeforeAt = 0L;
+              rec.errorText = "";
+            }
+          }
+          cur.bannerText = cur.batchMode ? "다운로드 재개 중…" : "책을 여는 중…";
+          cur.notifText = "네트워크가 복구되어 이어서 받습니다…";
+          dispatchWorkersLocked(appCtx, cur);
+          notifyBanner = cur.bannerText;
+          notifySid = cur.id;
+          resumed = true;
+        }
+      } else if (!ready) {
+        boolean shouldPause =
+            isAutoResumeEnabled(appCtx)
+                || (!cur.bypassWifiOnly && isWifiOnlyEnabled(appCtx));
+        if (shouldPause && !cur.activeSlots.isEmpty()) {
+          if (isAutoResumeEnabled(appCtx)) {
+            cur.waitingForNetwork = true;
+            String waitMsg = networkWaitMessage(appCtx, cur.bypassWifiOnly);
+            cur.bannerText = waitMsg;
+            cur.notifTitle = waitMsg;
+            cur.notifText = "연결되면 자동으로 이어서 받습니다";
+            toPause = new ArrayList<>(cur.activeSlots.size());
+            for (int i = cur.activeSlots.size() - 1; i >= 0; i--) {
+              ActiveSlot slot = cur.activeSlots.get(i);
+              if (!slot.pausedForNetwork) {
+                slot.pausedForNetwork = true;
+                slot.record.state = STATE_QUEUED;
+                slot.record.speedText = "";
+                toPause.add(slot.cancel);
+              }
+            }
+            notifyBanner = waitMsg;
+            notifySid = cur.id;
+            paused = true;
+          } else {
+            // Wi-Fi 전용 모드 ON + 자동 재개 OFF 상태에서 Wi-Fi가 끊기면 모바일 데이터 소모를 막기 위해 중단한다.
+            toPause = new ArrayList<>(cur.activeSlots.size());
+            for (ActiveSlot slot : cur.activeSlots) toPause.add(slot.cancel);
+          }
+        }
+      }
+    }
+    for (RemoteBooks.Cancel c : toPause) {
+      c.markCancelled();
+      EXECUTOR.execute(c::cancel);
+    }
+    DownloadService svc = instance;
+    if (svc != null) {
+      if (paused) svc.releaseWakeLock();
+      else if (resumed) svc.acquireWakeLock();
+      Session cur = active;
+      if (cur != null) svc.updateNotification(cur);
+    }
+    if (notifyBanner != null) {
+      Listener l = listener;
+      if (l != null) l.onDownloadProgress(notifySid, notifyBanner);
     }
   }
 
@@ -773,6 +1013,10 @@ public final class DownloadService extends Service {
 
   /** 사용자가 직접 누른 책 1권을 최우선으로 받는다. 기존 미리 받기 대기열이 있으면 버리지 않고 이어서 받는다. */
   static int startSingle(Context ctx, Target target) {
+    return startSingle(ctx, target, false);
+  }
+
+  static int startSingle(Context ctx, Target target, boolean bypassWifiOnce) {
     Context appCtx = ctx.getApplicationContext();
     RemoteBooks.Cancel cancelToPreempt = null;
     Session toStart = null;
@@ -781,6 +1025,7 @@ public final class DownloadService extends Service {
       pendingOpenBookId = 0L;
       Session cur = active;
       if (cur != null && cur.running && !cur.stopAll) {
+        if (bypassWifiOnce) cur.bypassWifiOnly = true;
         String outer = target.outerUrl();
         cur.openBookId = target.bookId;
         cur.openBookOuterUrl = outer;
@@ -808,7 +1053,10 @@ public final class DownloadService extends Service {
           cur.queue.addFirst(target);
           if (!existed) cur.totalPlanned++;
           if (cur.remainingLocked() > 1) cur.batchMode = true;
-          dispatchWorkersLocked(appCtx, cur);
+          if (!cur.waitingForNetwork || isNetworkReadyForDownload(appCtx, cur.bypassWifiOnly)) {
+            cur.waitingForNetwork = false;
+            dispatchWorkersLocked(appCtx, cur);
+          }
           sid = cur.id;
         } else {
           // 동시 슬롯이 가득 차면 가장 뒤에 시작한 일반 받기 1개를 뒤로 미루고, 새로 누른 책을 즉시 먼저 받는다.
@@ -839,6 +1087,7 @@ public final class DownloadService extends Service {
         }
       } else {
         Session fresh = createSessionLocked(Collections.singletonList(target), false, target.bookId);
+        fresh.bypassWifiOnly = bypassWifiOnce;
         toStart = fresh;
         sid = fresh.id;
       }
@@ -854,6 +1103,10 @@ public final class DownloadService extends Service {
 
   /** 미리 받기: 이미 받기가 진행 중이면 취소하지 않고 대기열(FIFO)에 추가하며 여유 병렬 슬롯이 있으면 즉시 시작한다. */
   static EnqueueResult enqueueBatch(Context ctx, List<Target> targets) {
+    return enqueueBatch(ctx, targets, false);
+  }
+
+  static EnqueueResult enqueueBatch(Context ctx, List<Target> targets, boolean bypassWifiOnce) {
     if (targets == null || targets.isEmpty()) return new EnqueueResult(0, 0, false);
     Context appCtx = ctx.getApplicationContext();
     Session toStart = null;
@@ -863,6 +1116,7 @@ public final class DownloadService extends Service {
     synchronized (LOCK) {
       Session cur = active;
       if (cur != null && cur.running && !cur.stopAll) {
+        if (bypassWifiOnce) cur.bypassWifiOnly = true;
         cur.batchMode = true;
         lastValidSessionId = cur.id;
         for (Target t : targets) {
@@ -877,7 +1131,10 @@ public final class DownloadService extends Service {
         sid = cur.id;
         appended = true;
         if (added > 0) {
-          dispatchWorkersLocked(appCtx, cur);
+          if (!cur.waitingForNetwork || isNetworkReadyForDownload(appCtx, cur.bypassWifiOnly)) {
+            cur.waitingForNetwork = false;
+            dispatchWorkersLocked(appCtx, cur);
+          }
           DownloadService svc = instance;
           if (svc != null) svc.updateNotification(cur);
         }
@@ -890,6 +1147,7 @@ public final class DownloadService extends Service {
         }
         if (!deduped.isEmpty()) {
           toStart = createSessionLocked(deduped, true, 0L);
+          toStart.bypassWifiOnly = bypassWifiOnce;
           sid = toStart.id;
           added = deduped.size();
         }
@@ -935,9 +1193,21 @@ public final class DownloadService extends Service {
 
   private static void launchSession(Context appCtx, Session session) {
     ensureForegroundStarted(appCtx);
+    ensureNetworkMonitor(appCtx);
     synchronized (LOCK) {
       if (active == session && session.running && !session.stopAll) {
-        dispatchWorkersLocked(appCtx, session);
+        if (!isNetworkReadyForDownload(appCtx, session.bypassWifiOnly)
+            && isAutoResumeEnabled(appCtx)) {
+          session.waitingForNetwork = true;
+          String waitMsg = networkWaitMessage(appCtx, session.bypassWifiOnly);
+          session.bannerText = waitMsg;
+          session.notifTitle = waitMsg;
+          session.notifText = "연결되면 자동으로 이어서 받습니다";
+          Listener l = listener;
+          if (l != null) l.onDownloadProgress(session.id, waitMsg);
+        } else {
+          dispatchWorkersLocked(appCtx, session);
+        }
       }
     }
   }
@@ -1003,6 +1273,7 @@ public final class DownloadService extends Service {
       LOCK.notifyAll();
       stillWorking = isAnyWorkRunningLocked();
     }
+    releaseNetworkMonitor();
     for (RemoteBooks.Cancel c : toCancel) {
       c.markCancelled();
       EXECUTOR.execute(c::cancel);
@@ -1162,16 +1433,29 @@ public final class DownloadService extends Service {
         saved = true;
       }
     } catch (InterruptedIOException interrupted) {
-      // 선점(preempted) · 개별 취소(singleCancelled) · 전체 취소 시에는 오류로 기록하지 않는다.
-      if (!slot.preempted && !slot.singleCancelled && !session.stopAll && active == session) {
-        itemFailure = interrupted;
+      // 선점(preempted) · 개별 취소(singleCancelled) · 네트워크 대기(pausedForNetwork) · 전체 취소 시에는 오류로 기록하지 않는다.
+      if (!slot.preempted
+          && !slot.singleCancelled
+          && !slot.pausedForNetwork
+          && !session.stopAll
+          && active == session) {
+        if (!session.bypassWifiOnly
+            && isWifiOnlyEnabled(appCtx)
+            && !isAutoResumeEnabled(appCtx)
+            && !isWifiOrUnmetered(appCtx)) {
+          itemFailure = new java.io.IOException("Wi-Fi 연결이 끊겨 다운로드를 중단했습니다.");
+        } else {
+          itemFailure = interrupted;
+        }
       }
     } catch (Exception err) {
-      itemFailure = err;
+      if (!slot.pausedForNetwork) itemFailure = err;
     }
 
     boolean notifySaved = false;
     boolean finishNow = false;
+    boolean enteredWait = false;
+    String waitBanner = null;
     int completed = 0;
     long openId = 0L;
     boolean batch = false;
@@ -1203,8 +1487,38 @@ public final class DownloadService extends Service {
           session.openBookOuterUrl = "";
         }
         notifySaved = true;
+      } else if (slot.pausedForNetwork && sessionAlive && !slot.singleCancelled) {
+        slot.record.state = STATE_QUEUED;
+        slot.record.speedText = "";
+        slot.record.errorText = "";
+        slot.record.autoRetries = 0;
+        slot.record.retryNotBeforeAt = 0L;
+        slot.record.speed.reset();
+        WebDav.forgetDirect(t.outerUrl());
+        if (!session.containsOuterLocked(t.outerUrl())) {
+          session.queue.addFirst(t);
+        }
       } else if (itemFailure != null && sessionAlive && !slot.singleCancelled) {
-        if (slot.record.autoRetries < 1 && isTransientDownloadError(itemFailure)) {
+        if (isAutoResumeEnabled(appCtx)
+            && isTransientDownloadError(itemFailure)
+            && !isNetworkReadyForDownload(appCtx, session.bypassWifiOnly)) {
+          // 네트워크 단절·Wi-Fi 이탈 시 실패 대신 대기 상태로 보류하고 복구 시 자동 재개한다.
+          slot.record.state = STATE_QUEUED;
+          slot.record.speedText = "";
+          slot.record.errorText = "";
+          slot.record.autoRetries = 0;
+          slot.record.retryNotBeforeAt = 0L;
+          slot.record.speed.reset();
+          WebDav.forgetDirect(t.outerUrl());
+          session.queue.addFirst(t);
+          session.waitingForNetwork = true;
+          String waitMsg = networkWaitMessage(appCtx, session.bypassWifiOnly);
+          session.bannerText = waitMsg;
+          session.notifTitle = waitMsg;
+          session.notifText = "연결되면 자동으로 이어서 받습니다";
+          enteredWait = true;
+          waitBanner = waitMsg;
+        } else if (slot.record.autoRetries < 1 && isTransientDownloadError(itemFailure)) {
           // 일시적 스트림·연결 끊김은 대기열 끝으로 보내 새 CDN 직링크로 1회 자동 이어받기한다.
           slot.record.autoRetries++;
           slot.record.state = STATE_QUEUED;
@@ -1232,8 +1546,10 @@ public final class DownloadService extends Service {
         }
       }
       if (sessionAlive) {
-        dispatchWorkersLocked(appCtx, session);
-        if (session.runningWorkers == 0 && session.queue.isEmpty()) {
+        if (!session.waitingForNetwork) {
+          dispatchWorkersLocked(appCtx, session);
+        }
+        if (session.runningWorkers == 0 && session.queue.isEmpty() && !session.waitingForNetwork) {
           finishNow = true;
           session.running = false;
           active = null;
@@ -1248,10 +1564,37 @@ public final class DownloadService extends Service {
       }
     }
 
+    if (enteredWait) {
+      ensureNetworkMonitor(appCtx);
+      DownloadService svc = instance;
+      if (svc != null) {
+        svc.releaseWakeLock();
+        svc.updateNotification(session);
+      }
+      Listener l = listener;
+      if (l != null && waitBanner != null) l.onDownloadProgress(session.id, waitBanner);
+    }
+
     if (notifySaved) {
+      if (RemoteBooks.isStorageLimitEnabled(appCtx)) {
+        final String keepOuter = t.outerUrl();
+        EXECUTOR.execute(
+            () -> {
+              long limitBytes = RemoteBooks.storageLimitGb(appCtx) * (1L << 30);
+              try (Library lib = new Library(appCtx)) {
+                RemoteBooks.EvictResult ev =
+                    RemoteBooks.enforceStorageLimit(
+                        appCtx, lib, limitBytes, Collections.singleton(keepOuter));
+                if (ev.deletedCount > 0) pendingRefresh = true;
+              } catch (Exception ignored) {
+              }
+            });
+      }
       notifyBookSaved(session, savedOpenBookId, openNow);
     }
     if (!finishNow) return;
+
+    releaseNetworkMonitor();
 
     pendingRefresh = true;
     DownloadService svc = instance;
@@ -1438,6 +1781,7 @@ public final class DownloadService extends Service {
   }
 
   private void updateNotification(Session s) {
+    if (s != null && !s.waitingForNetwork) renewWakeLockIfNeeded();
     try {
       NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
       if (nm != null) nm.notify(NOTIF_ID, buildProgressNotification(this, s));
@@ -1454,19 +1798,31 @@ public final class DownloadService extends Service {
           wakeLock.setReferenceCounted(false);
         }
       }
-      if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire(30L * 60L * 1000L);
+      if (wakeLock != null) {
+        wakeLock.acquire(30L * 60L * 1000L);
+        wakeLockAcquiredAt = System.currentTimeMillis();
+      }
     } catch (Exception ignored) {
+    }
+  }
+
+  private void renewWakeLockIfNeeded() {
+    if (wakeLock == null || !wakeLock.isHeld()
+        || System.currentTimeMillis() - wakeLockAcquiredAt >= 20L * 60L * 1000L) {
+      acquireWakeLock();
     }
   }
 
   private void releaseWakeLock() {
     try {
       if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+      wakeLockAcquiredAt = 0L;
     } catch (Exception ignored) {
     }
   }
 
   private void stopForegroundClean() {
+    releaseNetworkMonitor();
     releaseWakeLock();
     try {
       stopForeground(STOP_FOREGROUND_REMOVE);
@@ -1525,6 +1881,7 @@ public final class DownloadService extends Service {
 
   @Override
   public void onDestroy() {
+    releaseNetworkMonitor();
     releaseWakeLock();
     if (instance == this) instance = null;
     super.onDestroy();

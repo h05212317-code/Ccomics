@@ -65,12 +65,16 @@ final class Reader extends View {
   final Set<Integer> loading = new HashSet<>();
   final Set<Integer> probingMeta = new HashSet<>();
   final Map<Integer, String> errors = new HashMap<>();
+  final Map<Integer, Rect> cropRects = new ConcurrentHashMap<>();
+  final BitSet wideSplit = new BitSet();
   final RectF drawRect = new RectF();
+  final Rect srcRect = new Rect();
   final Matrix shadowMatrix = new Matrix();
   final LinearGradient curlShadow =
       new LinearGradient(0, 0, 1, 0, 0x58000000, 0, Shader.TileMode.CLAMP);
   final Matrix curlShadowShaderMatrix = new Matrix();
   final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+  final Paint pagePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
   final int touchSlop;
   boolean pagesDirty = true;
   int preparedPage = -1, preparedMode = -1, preparedErrors = -1, preparedLandscapeCount = -1;
@@ -80,6 +84,9 @@ final class Reader extends View {
   final GestureDetector immediateTaps, centerDoubleTaps;
   GestureDetector activeTaps;
   boolean doubleZoom, pinchZoom, tapTurn, swipeTurn, longPressVolume = true, brightnessGesture;
+  boolean autoCropMargin, splitWidePages, imageFilterEnabled;
+  int imageFilterMode, imageFilterStrength = 1;
+  ColorMatrixColorFilter pageColorFilter;
   static final float TAP_MIN_EDGE = 0.05f;
   static final float TAP_MIN_CENTER = 0.08f;
   boolean brightnessDrag, skipTouch, tapStartedTurn;
@@ -87,7 +94,7 @@ final class Reader extends View {
   final float previousWindowBrightness;
   final ScaleGestureDetector pinch;
   final OverScroller fling;
-  int page, target = -1, turn, side, mode, effect, tapEffect = 2, fit;
+  int page, target = -1, splitStep, targetSplitStep, turn, side, mode, effect, tapEffect = 2, fit;
   boolean rtl, solo, closed, drag, pinched;
   float downX, downY, lastY, progress, tilt, zoom = 1, panX, panY, scrollY;
   ValueAnimator animator;
@@ -470,6 +477,231 @@ final class Reader extends View {
           .apply();
   }
 
+  static ColorMatrixColorFilter buildPageFilter(boolean enabled, int filterMode, int strength) {
+    if (!enabled) return null;
+    float s = strength <= 0 ? 0.55f : (strength >= 2 ? 1.45f : 1.0f);
+    ColorMatrix cm = new ColorMatrix();
+    if (filterMode == 1) {
+      // 야간 따뜻한 색온도 + 소프트 디밍
+      float r = 1.0f - 0.04f * s;
+      float g = 0.93f - 0.05f * s;
+      float b = 0.80f - 0.10f * s;
+      cm.setScale(r, g, b, 1f);
+    } else if (filterMode == 2) {
+      // 다크 반전 (눈부심 완화를 위해 강도별 최대 명도 조절)
+      float gain = strength <= 0 ? 0.82f : (strength >= 2 ? 1.0f : 0.91f);
+      float inv = -gain;
+      float off = 255f * gain;
+      cm.set(
+          new float[] {
+            inv, 0, 0, 0, off,
+            0, inv, 0, 0, off,
+            0, 0, inv, 0, off,
+            0, 0, 0, 1, 0
+          });
+    } else {
+      // 선명화 (대비 향상 + 흐린 잉크 보강)
+      float c = 1f + 0.22f * s;
+      float t = (-0.5f * c + 0.5f) * 255f - 8f * s;
+      cm.set(
+          new float[] {
+            c, 0, 0, 0, t,
+            0, c, 0, 0, t,
+            0, 0, c, 0, t,
+            0, 0, 0, 1, 0
+          });
+    }
+    return new ColorMatrixColorFilter(cm);
+  }
+
+  private static int pixelLuma(int px) {
+    int r = (px >> 16) & 0xff;
+    int g = (px >> 8) & 0xff;
+    int b = px & 0xff;
+    return (r * 77 + g * 150 + b * 29) >> 8;
+  }
+
+  private static int pixelSat(int px) {
+    int r = (px >> 16) & 0xff;
+    int g = (px >> 8) & 0xff;
+    int b = px & 0xff;
+    int max = Math.max(r, Math.max(g, b));
+    int min = Math.min(r, Math.min(g, b));
+    return max - min;
+  }
+
+  /**
+   * 스캔본 상하좌우의 단색 흰/검은 여백을 경량 픽셀 샘플링으로 탐지해 비파괴 크롭 영역을 돌려준다.
+   * 컬러 전면 표지나 여백이 거의 없는 페이지는 null을 반환해 원본 그대로 표시한다.
+   */
+  static Rect detectContentBounds(Bitmap b) {
+    if (b == null || b.isRecycled()) return null;
+    int w = b.getWidth(), h = b.getHeight();
+    if (w < 32 || h < 32) return null;
+    int insetX = Math.min(2, w / 8), insetY = Math.min(2, h / 8);
+    int[] samples = {
+      b.getPixel(insetX, insetY),
+      b.getPixel(w - 1 - insetX, insetY),
+      b.getPixel(insetX, h - 1 - insetY),
+      b.getPixel(w - 1 - insetX, h - 1 - insetY),
+      b.getPixel(w / 2, insetY),
+      b.getPixel(w / 2, h - 1 - insetY),
+      b.getPixel(insetX, h / 2),
+      b.getPixel(w - 1 - insetX, h / 2)
+    };
+    int[] lumas = new int[samples.length];
+    int neutralCount = 0;
+    for (int i = 0; i < samples.length; i++) {
+      lumas[i] = pixelLuma(samples[i]);
+      if (pixelSat(samples[i]) <= 38) neutralCount++;
+    }
+    if (neutralCount < 6) return null;
+    Arrays.sort(lumas);
+    int bgLuma = (lumas[3] + lumas[4]) / 2;
+    if (bgLuma > 45 && bgLuma < 210) return null;
+    int agree = 0;
+    for (int i = 0; i < samples.length; i++) {
+      if (Math.abs(pixelLuma(samples[i]) - bgLuma) <= 34 && pixelSat(samples[i]) <= 38) agree++;
+    }
+    if (agree < 6) return null;
+
+    int maxY = Math.max(1, (int) (h * 0.22f));
+    int maxX = Math.max(1, (int) (w * 0.22f));
+    int stepAlongX = Math.max(1, w / 160);
+    int stepAlongY = Math.max(1, h / 160);
+    int stepInY = Math.max(1, h / 400);
+    int stepInX = Math.max(1, w / 400);
+
+    int[] rowBuf = new int[w];
+    int top = 0;
+    for (int y = 0; y < maxY; y += stepInY) {
+      b.getPixels(rowBuf, 0, w, 0, y, w, 1);
+      if (lineHasContent(rowBuf, w, stepAlongX, bgLuma)) break;
+      top = y + stepInY;
+    }
+    int bottom = h;
+    for (int y = h - 1; y >= h - maxY; y -= stepInY) {
+      b.getPixels(rowBuf, 0, w, 0, y, w, 1);
+      if (lineHasContent(rowBuf, w, stepAlongX, bgLuma)) break;
+      bottom = y;
+    }
+
+    int[] colBuf = new int[h];
+    int left = 0;
+    for (int x = 0; x < maxX; x += stepInX) {
+      b.getPixels(colBuf, 0, 1, x, 0, 1, h);
+      if (lineHasContent(colBuf, h, stepAlongY, bgLuma)) break;
+      left = x + stepInX;
+    }
+    int right = w;
+    for (int x = w - 1; x >= w - maxX; x -= stepInX) {
+      b.getPixels(colBuf, 0, 1, x, 0, 1, h);
+      if (lineHasContent(colBuf, h, stepAlongY, bgLuma)) break;
+      right = x;
+    }
+
+    int padX = Math.max(2, w / 100);
+    int padY = Math.max(2, h / 100);
+    left = Math.max(0, left - padX);
+    top = Math.max(0, top - padY);
+    right = Math.min(w, right + padX);
+    bottom = Math.min(h, bottom + padY);
+    int cw = right - left, ch = bottom - top;
+    if (cw < w * 0.45f || ch < h * 0.45f) return null;
+    if (cw >= w * 0.97f && ch >= h * 0.97f) return null;
+    return new Rect(left, top, right, bottom);
+  }
+
+  private static boolean lineHasContent(int[] buf, int len, int step, int bgLuma) {
+    int samples = 0, content = 0;
+    for (int i = 0; i < len; i += step) {
+      int px = buf[i];
+      samples++;
+      if (Math.abs(pixelLuma(px) - bgLuma) > 36 || pixelSat(px) > 38) content++;
+    }
+    return samples > 0 && content * 200 > samples * 3;
+  }
+
+  int effectivePaperColor() {
+    if (imageFilterEnabled) {
+      if (imageFilterMode == 2) return 0xff121212;
+      if (imageFilterMode == 1 && paper == 0xffffffff) return 0xfff2eadc;
+    }
+    return paper;
+  }
+
+  boolean isSplitActive() {
+    return splitWidePages && mode != 3 && !dual();
+  }
+
+  boolean isSplitPage(int i) {
+    if (!isSplitActive() || i < 0 || i >= count()) return false;
+    if (wideSplit.get(i)) return true;
+    Bitmap b = window.image(i);
+    if (b != null && b.getHeight() > 0) {
+      if (b.getWidth() > b.getHeight() * 1.15f) {
+        wideSplit.set(i);
+        return true;
+      }
+      return false;
+    }
+    Archive.PageMeta meta = archive.cachedMeta(i);
+    if (meta.hasDimensions() && meta.width > meta.height * 1.15f) {
+      wideSplit.set(i);
+      return true;
+    }
+    return false;
+  }
+
+  private void updateWideSplitForBitmap(int i, Bitmap b) {
+    if (b == null || b.getHeight() <= 0) return;
+    if (b.getWidth() > b.getHeight() * 1.15f) wideSplit.set(i);
+    else wideSplit.clear(i);
+  }
+
+  Rect computeDrawSrcRect(int i, Bitmap b, int step, Rect out) {
+    int bw = b.getWidth(), bh = b.getHeight();
+    Rect crop = autoCropMargin ? cropRects.get(i) : null;
+    int l = crop != null ? Math.max(0, Math.min(bw - 1, crop.left)) : 0;
+    int t = crop != null ? Math.max(0, Math.min(bh - 1, crop.top)) : 0;
+    int r = crop != null ? Math.max(l + 1, Math.min(bw, crop.right)) : bw;
+    int bt = crop != null ? Math.max(t + 1, Math.min(bh, crop.bottom)) : bh;
+    if (step >= 0 && isSplitPage(i)) {
+      int mid = l + (r - l) / 2;
+      boolean rightHalf = (step == 0) ? rtl : !rtl;
+      if (rightHalf) l = Math.min(r - 1, mid);
+      else r = Math.max(l + 1, mid);
+    }
+    if (l == 0 && t == 0 && r == bw && bt == bh) return null;
+    out.set(l, t, r, bt);
+    return out;
+  }
+
+  int[] nextStep(int dir) {
+    if (dir > 0) {
+      if (isSplitPage(page) && splitStep == 0) return new int[] {page, 1};
+      int p = next(1);
+      if (p >= count()) return null;
+      return new int[] {p, 0};
+    } else {
+      if (isSplitPage(page) && splitStep == 1) return new int[] {page, 0};
+      int p = next(-1);
+      if (p < 0) return null;
+      return new int[] {p, isSplitPage(p) ? 1 : 0};
+    }
+  }
+
+  void turnByKey(int dir) {
+    if (closed || dir == 0) return;
+    if (mode == 3) {
+      float step = Math.max(host.dp(120), getHeight() * 0.78f);
+      advanceScroll(dir > 0 ? step : -step);
+      return;
+    }
+    if (animator != null) animator.end();
+    animateTurn(dir);
+  }
+
   void readSettings() {
     readGestures();
     mode = host.prefs.getInt("mode", 0);
@@ -478,6 +710,13 @@ final class Reader extends View {
     effect = host.prefs.getInt("effect", 0);
     fit = host.prefs.getInt("fit", 0);
     paper = new int[] {0xff161817, 0xfff5f3eb, 0xffffffff}[host.prefs.getInt("paper", 0)];
+    autoCropMargin = host.prefs.getBoolean("autoCropMargin", false);
+    splitWidePages = host.prefs.getBoolean("splitWidePages", false);
+    imageFilterEnabled = host.prefs.getBoolean("imageFilterEnabled", false);
+    imageFilterMode = Math.max(0, Math.min(2, host.prefs.getInt("imageFilterMode", 0)));
+    imageFilterStrength = Math.max(0, Math.min(2, host.prefs.getInt("imageFilterStrength", 1)));
+    pageColorFilter = buildPageFilter(imageFilterEnabled, imageFilterMode, imageFilterStrength);
+    pagePaint.setColorFilter(pageColorFilter);
   }
 
   int count() {
@@ -500,8 +739,12 @@ final class Reader extends View {
   void optionsChanged() {
     cancelTurn();
     readSettings();
+    splitStep = 0;
+    targetSplitStep = 0;
     if (mode == 3) window.clear();
     else images.evictAll();
+    if (!autoCropMargin) cropRects.clear();
+    else computeCropsForVisibleAsync();
     if (effect != 0 && tapEffect != 0) {
       front = null;
       back = null;
@@ -515,6 +758,28 @@ final class Reader extends View {
     host.readerStatus();
   }
 
+  private void computeCropsForVisibleAsync() {
+    if (closed || !autoCropMargin) return;
+    int start = Math.max(0, page - 2);
+    int end = Math.min(count() - 1, page + 3);
+    for (int idx = start; idx <= end; idx++) {
+      if (cropRects.containsKey(idx)) continue;
+      final Bitmap bmp = mode == 3 ? images.get(idx) : window.image(idx);
+      if (bmp == null || bmp.isRecycled()) continue;
+      final int pIdx = idx;
+      submitIo(
+          1,
+          () -> {
+            if (closed || !autoCropMargin || bmp.isRecycled()) return;
+            Rect r = detectContentBounds(bmp);
+            if (r != null) {
+              cropRects.put(pIdx, r);
+              post(this::invalidate);
+            }
+          });
+    }
+  }
+
   float fitPanX, fitPanY;
 
   void resetZoom() {
@@ -526,6 +791,8 @@ final class Reader extends View {
   void seek(int p) {
     cancelTurn();
     page = Math.max(0, Math.min(count() - 1, p));
+    splitStep = 0;
+    targetSplitStep = 0;
     pagesDirty = true;
     geoSettledPage = -1;
     scrollY = 0;
@@ -539,7 +806,11 @@ final class Reader extends View {
     book.page = page;
     book.opened = System.currentTimeMillis();
     int[] s = spread(page);
-    if (count() > 0 && s[s.length - 1] == count() - 1) book.done = true;
+    boolean finishedLast =
+        count() > 0
+            && s[s.length - 1] == count() - 1
+            && (!isSplitPage(page) || splitStep == 1);
+    if (finishedLast) book.done = true;
     else if (count() > 1 && page < count() - 1) book.done = false;
     final int savedPage = page;
     final long savedOpened = book.opened;
@@ -561,7 +832,11 @@ final class Reader extends View {
     book.page = page;
     book.opened = Math.max(book.opened, System.currentTimeMillis());
     int[] s = spread(page);
-    if (count() > 0 && s[s.length - 1] == count() - 1) book.done = true;
+    boolean finishedLast =
+        count() > 0
+            && s[s.length - 1] == count() - 1
+            && (!isSplitPage(page) || splitStep == 1);
+    if (finishedLast) book.done = true;
     else if (count() > 1 && page < count() - 1) book.done = false;
     try {
       host.db.exec(
@@ -577,6 +852,8 @@ final class Reader extends View {
   protected void onSizeChanged(int w, int h, int oldW, int oldH) {
     cancelTurn();
     resetZoom();
+    splitStep = 0;
+    targetSplitStep = 0;
     pagesDirty = true;
     geoSettledPage = -1;
     if (mode == 3) {
@@ -602,13 +879,15 @@ final class Reader extends View {
         || errors.containsKey(i)
         || !loading.add(i)) return;
     final int w = Math.max(1000, getWidth()), h = Math.max(1400, getHeight());
+    final boolean wantCrop = autoCropMargin;
     submitIo(
         priority,
         () -> {
           if (closed) return;
           try {
             Bitmap b = archive.decode(i, w, h);
-            post(() -> pageDecoded(i, b));
+            Rect crop = wantCrop ? detectContentBounds(b) : null;
+            post(() -> pageDecoded(i, b, crop));
           } catch (Exception | OutOfMemoryError ex) {
             post(
                 () -> {
@@ -624,14 +903,22 @@ final class Reader extends View {
   }
 
   void pageDecoded(int i, Bitmap b) {
+    pageDecoded(i, b, autoCropMargin ? detectContentBounds(b) : null);
+  }
+
+  void pageDecoded(int i, Bitmap b, Rect crop) {
     loading.remove(i);
     if (closed) return;
+    if (crop != null) cropRects.put(i, crop);
+    else cropRects.remove(i);
+    updateWideSplitForBitmap(i, b);
     if (mode == 3) images.put(i, b);
     else {
       window.loaded(i, b);
       if (target < 0) window.present(spread(page));
     }
     resumeTurn();
+    if (i == page && isSplitActive()) host.readerStatus();
     if (host.overlay != null) host.refreshReaderImageInfo();
     invalidate();
   }
@@ -674,28 +961,36 @@ final class Reader extends View {
   }
 
   void drawPage(Canvas c, int i, float l, float r, int align) {
+    drawPage(c, i, l, r, align, -1);
+  }
+
+  void drawPage(Canvas c, int i, float l, float r, int align, int step) {
     float w = r - l, h = getHeight();
     Bitmap b = window.image(i);
     if (b == null) {
-      paint.setColor(0xffc4c7c4);
+      int bgPaper = effectivePaperColor();
+      paint.setColor(bgPaper == 0xff161817 || bgPaper == 0xff121212 ? 0xffc4c7c4 : 0xff4c524c);
       paint.setTextSize(host.dp(14));
       paint.setTextAlign(Paint.Align.CENTER);
       c.drawText("읽기 오류 · " + errors.get(i), (l + r) / 2, h / 2, paint);
       return;
     }
+    Rect src = computeDrawSrcRect(i, b, step, srcRect);
+    int srcW = src != null ? src.width() : b.getWidth();
+    int srcH = src != null ? src.height() : b.getHeight();
     float scale =
         fit == 1
-            ? w / b.getWidth()
-            : fit == 2 ? h / b.getHeight() : Math.min(w / b.getWidth(), h / b.getHeight());
-    float bw = b.getWidth() * scale, bh = b.getHeight() * scale;
+            ? w / srcW
+            : fit == 2 ? h / srcH : Math.min(w / srcW, h / srcH);
+    float bw = srcW * scale, bh = srcH * scale;
     float left = align < 0 ? r - bw : align > 0 ? l : l + (w - bw) / 2, top = (h - bh) / 2;
     if (bw > w) left = l + (w - bw) / 2 + fitPanX * (bw - w) / 2;
     if (bh > h) top += fitPanY * (bh - h) / 2;
     c.save();
     c.clipRect(l, 0, r, h);
-    paint.setColor(-1);
+    pagePaint.setColor(-1);
     drawRect.set(left, top, left + bw, top + bh);
-    c.drawBitmap(b, null, drawRect, paint);
+    c.drawBitmap(b, src, drawRect, pagePaint);
     c.restore();
   }
 
@@ -704,11 +999,16 @@ final class Reader extends View {
   }
 
   void sheet(Canvas c, int at) {
-    paint.setColor(paper);
+    sheet(c, at, at == page ? splitStep : 0);
+  }
+
+  void sheet(Canvas c, int at, int step) {
+    int bgPaper = effectivePaperColor();
+    paint.setColor(bgPaper);
     c.drawRect(0, 0, getWidth(), getHeight(), paint);
     int[] s = renderSpread(at);
     if (s.length == 0) {
-      paint.setColor(0xffc4c7c4);
+      paint.setColor(bgPaper == 0xff161817 || bgPaper == 0xff121212 ? 0xffc4c7c4 : 0xff4c524c);
       paint.setTextSize(host.dp(14));
       paint.setTextAlign(Paint.Align.CENTER);
       c.drawText("책을 여는 중…", getWidth() / 2f, getHeight() / 2f, paint);
@@ -717,12 +1017,12 @@ final class Reader extends View {
     int w = getWidth();
     if (s.length == 1) {
       if (dual() && !(solo && s[0] == 0) && !landscape.get(s[0])) {
-        drawPage(c, s[0], rtl ? w / 2f : 0, rtl ? w : w / 2f, rtl ? 1 : -1);
-      } else drawPage(c, s[0], 0, w, 0);
+        drawPage(c, s[0], rtl ? w / 2f : 0, rtl ? w : w / 2f, rtl ? 1 : -1, -1);
+      } else drawPage(c, s[0], 0, w, 0, isSplitPage(s[0]) ? step : -1);
       return;
     }
-    drawPage(c, s[rtl ? 1 : 0], 0, w / 2f, -1);
-    drawPage(c, s[rtl ? 0 : 1], w / 2f, w, 1);
+    drawPage(c, s[rtl ? 1 : 0], 0, w / 2f, -1, -1);
+    drawPage(c, s[rtl ? 0 : 1], w / 2f, w, 1, -1);
   }
 
   protected void onDraw(Canvas c) {
@@ -745,19 +1045,20 @@ final class Reader extends View {
     c.translate(panX, panY);
     c.scale(zoom, zoom, getWidth() / 2f, getHeight() / 2f);
     if (mode == 3) continuous(c);
-    else if (target < 0 || progress <= 0 || activeEffect() == 2 || !turnReady()) sheet(c, page);
+    else if (target < 0 || progress <= 0 || activeEffect() == 2 || !turnReady())
+      sheet(c, page, splitStep);
     else if (activeEffect() == 1) {
       float dx = -side * progress * getWidth();
       c.save();
       c.translate(dx, 0);
-      sheet(c, page);
+      sheet(c, page, splitStep);
       c.restore();
       c.save();
       c.translate(dx + side * getWidth(), 0);
-      sheet(c, target);
+      sheet(c, target, targetSplitStep);
       c.restore();
-    } else if (turn < 0) curl(c, target, page, -side, 1 - progress);
-    else curl(c, page, target, side, progress);
+    } else if (turn < 0) curl(c, target, targetSplitStep, page, splitStep, -side, 1 - progress);
+    else curl(c, page, splitStep, target, targetSplitStep, side, progress);
     c.restore();
     if (mode != 3 && target < 0) inspectGeometry();
   }
@@ -792,7 +1093,7 @@ final class Reader extends View {
     leavesReady = false;
   }
 
-  void leaves(boolean half, int from, int to, int side) {
+  void leaves(boolean half, int from, int fromStep, int to, int toStep, int side) {
     if (leavesReady) return;
     int w = getWidth(), h = getHeight(), leaf = half ? (w + 1) / 2 : w;
     float ratio = Math.min(1f, Math.min(1600f / h, 1400f / leaf));
@@ -804,16 +1105,16 @@ final class Reader extends View {
     Canvas f = new Canvas(front);
     f.scale(bw / (float) leaf, bh / (float) h);
     if (half && side > 0) f.translate(-(w - leaf), 0);
-    sheet(f, from);
+    sheet(f, from, fromStep);
     Canvas b = new Canvas(back);
     b.scale(bw / (float) leaf, bh / (float) h);
     b.translate(leaf, 0);
     b.scale(-1, 1);
     if (half) {
       if (side < 0) b.translate(-(w - leaf), 0);
-      sheet(b, to);
+      sheet(b, to, toStep);
     } else {
-      b.drawColor(paper);
+      b.drawColor(effectivePaperColor());
       paint.setColor(-1);
       paint.setAlpha(180);
       drawRect.set(0, 0, leaf, h);
@@ -824,19 +1125,19 @@ final class Reader extends View {
   }
 
   // Each strip lies flat, follows the circular bend, then returns along the reverse face.
-  void curl(Canvas c, int from, int to, int side, float progress) {
+  void curl(Canvas c, int from, int fromStep, int to, int toStep, int side, float progress) {
     final int w = getWidth(), h = getHeight();
     boolean half = dual() && spread(from).length == 2 && spread(to).length == 2;
     float leaf = half ? w / 2f : w, spine = half ? w / 2f : (side > 0 ? 0 : w);
-    sheet(c, to);
+    sheet(c, to, toStep);
     if (half) {
       c.save();
       if (side > 0) c.clipRect(0, 0, spine, h);
       else c.clipRect(spine, 0, w, h);
-      sheet(c, from);
+      sheet(c, from, fromStep);
       c.restore();
     }
-    leaves(half, from, to, side);
+    leaves(half, from, fromStep, to, toStep, side);
     float amount = (float) Math.sin(progress * Math.PI);
     float radius = Math.max(.1f, leaf * .105f * amount);
     float distance = leaf * 2 * progress;
@@ -951,9 +1252,11 @@ final class Reader extends View {
 
   float itemHeight(int i) {
     Bitmap b = images.get(i);
-    return b == null
-        ? getWidth() * 1.45f
-        : Math.max(1, getWidth() * b.getHeight() / (float) b.getWidth());
+    if (b == null) return getWidth() * 1.45f;
+    Rect src = computeDrawSrcRect(i, b, -1, srcRect);
+    int srcW = src != null ? src.width() : b.getWidth();
+    int srcH = src != null ? src.height() : b.getHeight();
+    return Math.max(1, getWidth() * srcH / (float) srcW);
   }
 
   void advanceScroll(float dy) {
@@ -980,18 +1283,21 @@ final class Reader extends View {
   }
 
   void continuous(Canvas c) {
-    c.drawColor(paper);
+    int bgPaper = effectivePaperColor();
+    c.drawColor(bgPaper);
     float top = -scrollY;
+    int msgColor = bgPaper == 0xff161817 || bgPaper == 0xff121212 ? 0xffc4c7c4 : 0xff4c524c;
     for (int i = page; i < count() && top < getHeight(); i++) {
       request(i, 0);
       Bitmap b = images.get(i);
       float h = itemHeight(i);
       if (b != null) {
-        paint.setColor(-1);
+        Rect src = computeDrawSrcRect(i, b, -1, srcRect);
+        pagePaint.setColor(-1);
         drawRect.set(0, top, getWidth(), top + h);
-        c.drawBitmap(b, null, drawRect, paint);
+        c.drawBitmap(b, src, drawRect, pagePaint);
       } else {
-        paint.setColor(-1);
+        paint.setColor(msgColor);
         paint.setTextSize(host.dp(14));
         paint.setTextAlign(Paint.Align.CENTER);
         c.drawText(
@@ -1040,7 +1346,10 @@ final class Reader extends View {
     for (int i : group) {
       Bitmap b = window.image(i);
       if (b == null) continue;
-      float aspect = b.getWidth() / (float) b.getHeight();
+      Rect src = computeDrawSrcRect(i, b, isSplitPage(i) ? splitStep : -1, srcRect);
+      float srcW = src != null ? src.width() : b.getWidth();
+      float srcH = src != null ? src.height() : b.getHeight();
+      float aspect = srcW / srcH;
       overflow = Math.max(overflow, fit == 1 ? w / aspect - h : h * aspect - w);
     }
     if (overflow <= 1
@@ -1168,13 +1477,13 @@ final class Reader extends View {
         && drag
         && target < 0
         && !pinched
-        && next(1) >= count()
+        && nextStep(1) == null
         && (rtl ? x - downX : downX - x) > getWidth() * .15f) host.nextVolume();
     if (action == MotionEvent.ACTION_UP
         && drag
         && target < 0
         && !pinched
-        && next(-1) < 0
+        && nextStep(-1) == null
         && (rtl ? downX - x : x - downX) > getWidth() * .15f) host.previousVolume();
     if (action == MotionEvent.ACTION_UP && drag && target >= 0) {
       boolean flick = progress > .045 && android.os.SystemClock.uptimeMillis() - touchStart < 330;
@@ -1189,9 +1498,10 @@ final class Reader extends View {
 
   void startTurn(int dir) {
     preparePages();
-    int p = next(dir);
-    if (p < 0 || p >= count()) return;
-    target = p;
+    int[] dest = nextStep(dir);
+    if (dest == null) return;
+    target = dest[0];
+    targetSplitStep = dest[1];
     tapStartedTurn = false;
     turn = dir;
     side = (dir > 0) == rtl ? -1 : 1;
@@ -1201,12 +1511,10 @@ final class Reader extends View {
 
   void animateTurn(int dir) {
     if (target >= 0) return;
-    if (next(dir) >= count()) {
-      host.nextVolume();
-      return;
-    }
-    if (next(dir) < 0) {
-      host.previousVolume();
+    int[] dest = nextStep(dir);
+    if (dest == null) {
+      if (dir > 0) host.nextVolume();
+      else host.previousVolume();
       return;
     }
     startTurn(dir);
@@ -1268,13 +1576,18 @@ final class Reader extends View {
 
   void finish(boolean commit) {
     if (commit && target >= 0) {
+      int nextPage = spread(target)[0];
+      boolean pageChanged = nextPage != page;
       window.present(spread(target));
-      page = spread(target)[0];
+      page = nextPage;
+      splitStep = isSplitPage(page) ? targetSplitStep : 0;
       pagesDirty = true;
       geoSettledPage = -1;
-      save();
+      if (pageChanged || (page == count() - 1 && splitStep == 1)) save();
+      else host.readerStatus();
     }
     target = -1;
+    targetSplitStep = 0;
     waitingToCommit = false;
     flushDeferredLandscape(false);
     progress = 0;
@@ -1290,6 +1603,7 @@ final class Reader extends View {
       animator = null;
     }
     target = -1;
+    targetSplitStep = 0;
     waitingToCommit = false;
     flushDeferredLandscape(false);
     progress = 0;

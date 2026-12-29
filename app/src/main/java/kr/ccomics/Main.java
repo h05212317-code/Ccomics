@@ -3,11 +3,13 @@ package kr.ccomics;
 import android.animation.*;
 import android.app.*;
 import android.content.*;
+import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.graphics.*;
 import android.graphics.drawable.*;
 import android.net.Uri;
 import android.os.*;
+import android.provider.DocumentsContract;
 import android.text.*;
 import android.text.style.ForegroundColorSpan;
 import android.util.LruCache;
@@ -133,6 +135,12 @@ public final class Main extends Activity {
   boolean settingsDirty;
   Library.Book manageTargetBook;
   boolean manageInDetail;
+  static final int REQUEST_BACKUP_EXPORT = 43,
+      REQUEST_BACKUP_IMPORT = 44,
+      REQUEST_REGRANT_LOCAL = 45;
+  long regrantSourceId;
+  final Set<Long> autoPrefetchedIds = new HashSet<>();
+  boolean silentPrefetchSession;
   String selected = "", shelf = "", query = "", scanMessage = "";
   int filter, gridIndex, gridOffset, volumeIndex, volumeOffset;
   volatile int requestId;
@@ -154,7 +162,7 @@ public final class Main extends Activity {
     int customOrder;
     final long maxOpened;
     final long maxId;
-    final boolean hasFav, hasReading, hasDone;
+    final boolean hasFav, hasReading, hasDone, isUnread;
     final int remoteState;
     final Set<String> shelves;
 
@@ -171,6 +179,7 @@ public final class Main extends Activity {
       int maxRating = 0, maxCustom = 0;
       long opened = 0, added = 0;
       boolean fav = false, reading = false, done = false;
+      boolean allDone = !books.isEmpty();
       boolean allExt = !books.isEmpty(), allCached = !books.isEmpty(), anyCached = false;
       Set<String> sh = null;
       StringBuilder blob = new StringBuilder();
@@ -184,6 +193,7 @@ public final class Main extends Activity {
         if (b.fav) fav = true;
         if (b.opened > 0 && !b.done) reading = true;
         if (b.done) done = true;
+        else allDone = false;
         if (!Library.external(b)) {
           allExt = false;
           allCached = false;
@@ -214,6 +224,7 @@ public final class Main extends Activity {
       this.hasFav = fav;
       this.hasReading = reading;
       this.hasDone = done;
+      this.isUnread = !allDone && !reading;
       boolean filled = cloudFillOnAny ? anyCached : allCached;
       this.remoteState = !allExt ? REMOTE_NONE : (filled ? REMOTE_CACHED : REMOTE_CLOUD);
       this.shelves = sh == null ? Collections.emptySet() : sh;
@@ -229,6 +240,7 @@ public final class Main extends Activity {
       if (tabFilter == 1 && !hasReading) return false;
       if (tabFilter == 2 && !hasDone) return false;
       if (tabFilter == 3 && !hasFav) return false;
+      if (tabFilter == 4 && !isUnread) return false;
       if (qLower.isEmpty()) return true;
       if (displayTitleLower.contains(qLower) || searchBlob.contains(qLower)) return true;
       for (int i = 0; i < books.size(); i++) {
@@ -1293,11 +1305,16 @@ public final class Main extends Activity {
     return dark ? 0xff4ea3ff : 0xff2580eb;
   }
 
+  boolean showUnreadFilter() {
+    return prefs != null && prefs.getBoolean("showUnreadFilter", false);
+  }
+
   String filterLabel() {
-    String[] labels = {"전체", "읽는 중", "완독", "즐겨찾기"};
-    String f = labels[Math.max(0, Math.min(labels.length - 1, filter))];
+    String[] labels = {"전체", "읽는 중", "완독", "즐겨찾기", "안 읽음"};
+    int effective = filter == 4 && !showUnreadFilter() ? 0 : filter;
+    String f = labels[Math.max(0, Math.min(labels.length - 1, effective))];
     if (shelf.isEmpty()) return f;
-    return filter == 0 ? shelf : shelf + " · " + f;
+    return effective == 0 ? shelf : shelf + " · " + f;
   }
 
   void showLibraryMenu() {
@@ -1307,13 +1324,14 @@ public final class Main extends Activity {
     pad(box, 20, 8);
     scroll.addView(box);
 
-    int[] counts = new int[4];
+    int[] counts = new int[5];
     for (SeriesEntry e : entries.values()) {
       if (!shelf.isEmpty() && !e.shelves.contains(shelf)) continue;
       counts[0]++;
       if (e.hasReading) counts[1]++;
       if (e.hasDone) counts[2]++;
       if (e.hasFav) counts[3]++;
+      if (e.isUnread) counts[4]++;
     }
 
     final AlertDialog[] holder = new AlertDialog[1];
@@ -1321,16 +1339,17 @@ public final class Main extends Activity {
     pad(filterHdr, 0, 6);
     box.addView(filterHdr);
 
-    String[] filterNames = {"전체", "읽는 중", "완독", "즐겨찾기"};
-    for (int i = 0; i < filterNames.length; i++) {
-      final int idx = i;
-      boolean active = filter == i;
+    String[] filterNames = {"전체", "읽는 중", "완독", "즐겨찾기", "안 읽음"};
+    int[] filterOrder = showUnreadFilter() ? new int[] {0, 4, 1, 2, 3} : new int[] {0, 1, 2, 3};
+    for (int idx : filterOrder) {
+      boolean active = filter == idx;
       LinearLayout item = row();
       pad(item, 4, 11);
       item.setMinimumHeight(dp(44));
-      TextView name = label((active ? "✓  " : "") + filterNames[i], 15, active ? accent : ink, active);
+      TextView name =
+          label((active ? "✓  " : "") + filterNames[idx], 15, active ? accent : ink, active);
       weight(item, name);
-      item.addView(label(String.valueOf(counts[i]), 14, active ? countAccentColor() : muted, true));
+      item.addView(label(String.valueOf(counts[idx]), 14, active ? countAccentColor() : muted, true));
       item.setOnClickListener(
           v -> {
             detachDownloadAutoOpen();
@@ -1406,9 +1425,96 @@ public final class Main extends Activity {
             createOrRenameShelf(false);
           });
       box.addView(renameBtn, -1, -2);
+
+      final String delTarget = shelf;
+      TextView deleteBtn = label("현재 책장 삭제", 14, dark ? 0xffff7b7b : 0xffc62828, true);
+      pad(deleteBtn, 4, 10);
+      deleteBtn.setMinimumHeight(dp(44));
+      deleteBtn.setGravity(Gravity.CENTER_VERTICAL);
+      deleteBtn.setOnClickListener(
+          v -> {
+            if (holder[0] != null) holder[0].dismiss();
+            confirmDeleteShelf(delTarget);
+          });
+      box.addView(deleteBtn, -1, -2);
     }
 
     holder[0] = builder.setTitle("보기 및 책장").setView(scroll).setNegativeButton("닫기", null).show();
+  }
+
+  void confirmDeleteShelf(String targetShelf) {
+    if (targetShelf == null || targetShelf.isEmpty() || db == null) return;
+    dialog()
+        .setTitle("책장 삭제")
+        .setMessage(
+            "'"
+                + targetShelf
+                + "' 책장을 삭제하시겠습니까?\n책장에 들어 있던 작품은 삭제되지 않고 전체 책장으로 이동합니다.")
+        .setPositiveButton(
+            "삭제",
+            (d, w) -> {
+              db.deleteShelf(targetShelf);
+              if (targetShelf.equals(shelf)) shelf = "";
+              selected = "";
+              library(false);
+              if (settingsPage != SETTINGS_NONE) refreshSettingsView();
+              toast("'" + targetShelf + "' 책장을 삭제했습니다.");
+            })
+        .setNegativeButton("취소", null)
+        .show();
+  }
+
+  void markReadUpTo(Library.Book targetBook) {
+    if (targetBook == null || db == null) return;
+    List<Library.Book> group = groups.get(targetBook.grp);
+    if (group == null || group.isEmpty()) return;
+    List<Library.Book> sorted = new ArrayList<>(group);
+    Order.sortBooks(sorted);
+    int idx = -1;
+    for (int i = 0; i < sorted.size(); i++) {
+      if (sorted.get(i).id == targetBook.id) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx < 0) return;
+    List<Long> ids = new ArrayList<>(idx + 1);
+    for (int i = 0; i <= idx; i++) {
+      Library.Book item = sorted.get(i);
+      item.done = true;
+      ids.add(item.id);
+    }
+    db.markBooksDone(ids);
+    rebuildEntry(targetBook.grp);
+    settingsDirty = true;
+    refreshSettingsView();
+    toast("1~" + (idx + 1) + "권(총 " + ids.size() + "권)을 완독 처리했습니다.");
+  }
+
+  void confirmResetSeriesReadState(Library.Book targetBook) {
+    if (targetBook == null || db == null) return;
+    List<Library.Book> group = groups.getOrDefault(targetBook.grp, Collections.singletonList(targetBook));
+    String name = seriesDisplayName(targetBook.grp, group);
+    dialog()
+        .setTitle("시리즈 전체 미독 초기화")
+        .setMessage(
+            "'" + name + "' 전체(" + group.size() + "권)의 완독 상태와 읽던 페이지를 초기화하시겠습니까?")
+        .setPositiveButton(
+            "초기화",
+            (d, w) -> {
+              db.resetSeriesReadState(targetBook.grp);
+              for (Library.Book item : group) {
+                item.done = false;
+                item.opened = 0L;
+                item.page = 0;
+              }
+              rebuildEntry(targetBook.grp);
+              settingsDirty = true;
+              refreshSettingsView();
+              toast("시리즈 전체를 미독 상태로 초기화했습니다.");
+            })
+        .setNegativeButton("취소", null)
+        .show();
   }
 
   void createOrRenameShelf(boolean create) {
@@ -4138,7 +4244,43 @@ public final class Main extends Activity {
       updates.afterPermission();
       return;
     }
-    if (result != RESULT_OK || data == null || code < 41 || code > 42) return;
+    if (result != RESULT_OK || data == null) return;
+    if (code == REQUEST_BACKUP_EXPORT) {
+      Uri uri = data.getData();
+      if (uri != null) performBackupExport(uri);
+      return;
+    }
+    if (code == REQUEST_BACKUP_IMPORT) {
+      Uri uri = data.getData();
+      if (uri != null) performBackupImport(uri);
+      return;
+    }
+    if (code == REQUEST_REGRANT_LOCAL) {
+      Uri uri = data.getData();
+      long targetId = regrantSourceId;
+      regrantSourceId = 0L;
+      if (uri != null) {
+        try {
+          getContentResolver()
+              .takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+          if (targetId > 0 && db != null) {
+            Library.Source existing = db.source(targetId);
+            if (existing != null && !existing.url.equals(uri.toString())) {
+              if (db.strings("SELECT id FROM sources WHERE url=?", uri.toString()).isEmpty()) {
+                db.exec("UPDATE sources SET url=? WHERE id=?", uri.toString(), targetId);
+              }
+            }
+            refreshSettingsView();
+            toast("폴더 접근 권한을 다시 승인했습니다.");
+            scan(Collections.singletonList(targetId));
+          }
+        } catch (Exception e) {
+          alert("권한 재승인 실패", Library.reason(e));
+        }
+      }
+      return;
+    }
+    if (code < 41 || code > 42) return;
     ArrayList<Uri> uris = new ArrayList<>();
     if (data.getClipData() != null) {
       for (int i = 0; i < data.getClipData().getItemCount(); i++)
@@ -4155,6 +4297,165 @@ public final class Main extends Activity {
     } catch (Exception e) {
       alert("파일 등록", Library.reason(e));
     }
+  }
+
+  void startBackupExport() {
+    String date =
+        new java.text.SimpleDateFormat("yyyyMMdd", Locale.US).format(new Date());
+    Intent in = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+    in.addCategory(Intent.CATEGORY_OPENABLE);
+    in.setType("application/json");
+    in.putExtra(Intent.EXTRA_TITLE, "ccomics-backup-" + date + ".json");
+    try {
+      startActivityForResult(in, REQUEST_BACKUP_EXPORT);
+    } catch (Exception e) {
+      alert("백업 내보내기 실패", Library.reason(e));
+    }
+  }
+
+  void startBackupImport() {
+    Intent in = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+    in.addCategory(Intent.CATEGORY_OPENABLE);
+    in.setType("*/*");
+    in.putExtra(
+        Intent.EXTRA_MIME_TYPES,
+        new String[] {"application/json", "text/plain", "application/octet-stream"});
+    try {
+      startActivityForResult(in, REQUEST_BACKUP_IMPORT);
+    } catch (Exception e) {
+      alert("백업 복원 실패", Library.reason(e));
+    }
+  }
+
+  void performBackupExport(Uri uri) {
+    if (db == null) return;
+    toast("서재 백업을 내보내는 중…");
+    worker.execute(
+        () -> {
+          try (OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+            if (out == null) throw new IOException("선택한 위치에 파일을 쓸 수 없습니다.");
+            LibraryBackup.ExportResult res = LibraryBackup.exportToStream(this, db, prefs, out);
+            runOnUiThread(
+                () -> {
+                  if (isDestroyed()) return;
+                  alert(
+                      "서재 백업 완료",
+                      "작품 기록 "
+                          + res.books
+                          + "권 · 책장 "
+                          + res.shelves
+                          + "개 · 책갈피 "
+                          + res.marks
+                          + "개를 JSON 파일로 저장했습니다.");
+                });
+          } catch (Exception e) {
+            runOnUiThread(
+                () -> {
+                  if (!isDestroyed()) alert("백업 내보내기 실패", Library.reason(e));
+                });
+          }
+        });
+  }
+
+  void performBackupImport(Uri uri) {
+    if (db == null) return;
+    toast("서재 백업을 복원하는 중…");
+    worker.execute(
+        () -> {
+          try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new IOException("선택한 백업 파일을 열 수 없습니다.");
+            LibraryBackup.ImportResult res = LibraryBackup.importFromStream(this, db, prefs, in);
+            runOnUiThread(
+                () -> {
+                  if (isDestroyed()) return;
+                  settingsDirty = true;
+                  library(false);
+                  if (settingsPage != SETTINGS_NONE) refreshSettingsView();
+                  String msg =
+                      "복원 완료: 책 "
+                          + res.restoredBooks
+                          + "권 · 책갈피 "
+                          + res.restoredMarks
+                          + "개 · 책장 "
+                          + res.restoredShelves
+                          + "개"
+                          + (res.restoredSeriesOptions > 0
+                              ? " · 작품별 읽기 설정 " + res.restoredSeriesOptions + "건"
+                              : "")
+                          + (res.unmatchedBooks > 0
+                              ? "\n\n현재 서재에 아직 없는 책 " + res.unmatchedBooks + "권은 건너뛰었습니다."
+                              : "");
+                  alert("서재 복원 완료", msg);
+                });
+          } catch (Exception e) {
+            runOnUiThread(
+                () -> {
+                  if (!isDestroyed()) alert("백업 복원 실패", Library.reason(e));
+                });
+          }
+        });
+  }
+
+  boolean hasLocalSourcePermission(String url) {
+    if (url == null || !url.startsWith("content://")) return true;
+    try {
+      Uri target = Uri.parse(url);
+      for (UriPermission p : getContentResolver().getPersistedUriPermissions()) {
+        if (p.isReadPermission() && target.equals(p.getUri())) return true;
+      }
+      return false;
+    } catch (Exception ignored) {
+      return false;
+    }
+  }
+
+  void regrantLocalSourcePermission(Library.Source src) {
+    if (src == null) return;
+    regrantSourceId = src.id;
+    Uri uri = Uri.parse(src.url);
+    boolean isTree = DocumentsContract.isTreeUri(uri);
+    Intent in = new Intent(isTree ? Intent.ACTION_OPEN_DOCUMENT_TREE : Intent.ACTION_OPEN_DOCUMENT);
+    if (!isTree) {
+      in.setType("*/*");
+      in.addCategory(Intent.CATEGORY_OPENABLE);
+    }
+    in.addFlags(
+        Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+    try {
+      in.putExtra(DocumentsContract.EXTRA_INITIAL_URI, uri);
+    } catch (Exception ignored) {
+    }
+    try {
+      startActivityForResult(in, REQUEST_REGRANT_LOCAL);
+    } catch (Exception e) {
+      regrantSourceId = 0L;
+      alert("권한 재승인 실패", Library.reason(e));
+    }
+  }
+
+  void enforceStorageLimitNow() {
+    if (db == null || !RemoteBooks.isStorageLimitEnabled(this)) return;
+    long limitBytes = RemoteBooks.storageLimitGb(this) * (1L << 30);
+    worker.execute(
+        () -> {
+          RemoteBooks.EvictResult res =
+              RemoteBooks.enforceStorageLimit(this, db, limitBytes, Collections.emptySet());
+          runOnUiThread(
+              () -> {
+                if (isDestroyed()) return;
+                if (res.deletedCount > 0) {
+                  settingsDirty = true;
+                  if (reader == null) refreshRemoteEntries();
+                  if (settingsPage != SETTINGS_NONE) refreshSettingsView();
+                  toast(
+                      "용량 상한에 맞춰 "
+                          + res.deletedCount
+                          + "개 파일("
+                          + RemoteBooks.formatSize(res.freedBytes)
+                          + ")을 정리했습니다.");
+                }
+              });
+        });
   }
 
   void smb() {
@@ -4573,27 +4874,46 @@ public final class Main extends Activity {
   }
 
   void confirmRemoveSource(Library.Source src) {
+    int kind = Library.sourceKind(src.url);
+    String originNote;
+    if (kind == Library.SOURCE_PIKPAK) originNote = "원본 파일(PikPak)은 지워지지 않습니다.";
+    else if (kind == Library.SOURCE_PC) originNote = "원본 파일(PC)은 지워지지 않습니다.";
+    else if (kind == Library.SOURCE_SMB) originNote = "Windows 공유 폴더 원본 파일은 지워지지 않습니다.";
+    else originNote = "기기에 저장된 원본 파일은 지워지지 않습니다.";
+    String extra =
+        kind == Library.SOURCE_PIKPAK || kind == Library.SOURCE_PC ? " 및 보관본을" : "을";
     dialog()
-        .setTitle("원격 폴더 연결 해제")
+        .setTitle("폴더 연결 해제")
         .setMessage(
-            WebDav.displayName(src.url)
-                + " 연결을 해제하고 서재 목록 및 보관본을 정리합니다.\n원본 파일("
-                + (WebDav.isPikPak(src.url) ? "PikPak" : "PC")
-                + ")은 지워지지 않습니다.")
+            Library.sourceDisplayName(src.url)
+                + " 연결을 해제하고 서재 목록"
+                + extra
+                + " 정리합니다.\n"
+                + originNote)
         .setPositiveButton(
             "연결 해제",
             (d, w) -> {
-              if (loadingBook) abortActiveDownload();
+              if (loadingBook && WebDav.isUrl(src.url)) abortActiveDownload();
               worker.execute(
                   () -> {
                     db.removeSource(src.id);
                     prefs.edit().remove("sourceMode-" + src.id).apply();
+                    if (kind == Library.SOURCE_LOCAL && src.url.startsWith("content://")) {
+                      try {
+                        getContentResolver()
+                            .releasePersistableUriPermission(
+                                Uri.parse(src.url), Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                      } catch (Exception ignored) {
+                      }
+                    }
                     runOnUiThread(
                         () -> {
                           if (isDestroyed()) return;
                           selected = "";
+                          settingsDirty = true;
                           library(false);
-                          toast("원격 폴더 연결을 해제했습니다.");
+                          if (settingsPage != SETTINGS_NONE) refreshSettingsView();
+                          toast("폴더 연결을 해제했습니다.");
                         });
                   });
             })
@@ -4606,6 +4926,7 @@ public final class Main extends Activity {
   }
 
   void editSourceAuthDialog(Library.Source src) {
+    boolean isSmb = Library.sourceKind(src.url) == Library.SOURCE_SMB;
     LinearLayout box = col();
     pad(box, 22, 8);
     TextView note =
@@ -4618,7 +4939,7 @@ public final class Main extends Activity {
     box.addView(note);
     EditText userEdit = new EditText(this);
     userEdit.setSingleLine();
-    userEdit.setHint("사용자 이름");
+    userEdit.setHint(isSmb ? "계정 또는 도메인\\계정" : "사용자 이름");
     userEdit.setText(src.user);
     box.addView(userEdit);
     EditText passEdit = new EditText(this);
@@ -4638,12 +4959,24 @@ public final class Main extends Activity {
               new Thread(
                   () -> {
                     try {
-                      WebDav.list(src.url, WebDav.auth(u, p));
+                      if (isSmb) {
+                        jcifs.CIFSContext smbCtx = Archive.server(u, p);
+                        try (jcifs.smb.SmbFile dir = new jcifs.smb.SmbFile(src.url, smbCtx)) {
+                          dir.listFiles();
+                        } finally {
+                          try {
+                            smbCtx.close();
+                          } catch (Exception ignored) {
+                          }
+                        }
+                      } else {
+                        WebDav.list(src.url, WebDav.auth(u, p));
+                      }
                       db.updateSourceAuth(src.id, u, p);
                       runOnUiThread(
                           () -> {
                             if (isDestroyed()) return;
-                            setSourceMode(src.id, SOURCE_ON);
+                            if (!isSmb) setSourceMode(src.id, SOURCE_ON);
                             toast("계정 정보를 저장했습니다.");
                             scan(Collections.singletonList(src.id));
                           });
@@ -4700,7 +5033,8 @@ public final class Main extends Activity {
 
   boolean refreshSources(boolean pulled) {
     if (!scanning.isEmpty() || DownloadService.isScanning()) return false;
-    List<Long> ids = new ArrayList<>();
+    List<Long> localIds = new ArrayList<>();
+    List<Long> remoteIds = new ArrayList<>();
     int totalSources = 0;
     try (android.database.Cursor c =
         db.getReadableDatabase().rawQuery("SELECT id,url FROM sources", null)) {
@@ -4708,7 +5042,11 @@ public final class Main extends Activity {
         totalSources++;
         long id = c.getLong(0);
         String url = c.getString(1) == null ? "" : c.getString(1);
-        if (!WebDav.isUrl(url) || sourceMode(id, url) == SOURCE_ON) ids.add(id);
+        if (WebDav.isUrl(url)) {
+          if (sourceMode(id, url) == SOURCE_ON) remoteIds.add(id);
+        } else {
+          localIds.add(id);
+        }
       }
     }
     if (totalSources == 0) {
@@ -4716,10 +5054,32 @@ public final class Main extends Activity {
       else addMenu();
       return false;
     }
-    if (ids.isEmpty()) {
+    if (localIds.isEmpty() && remoteIds.isEmpty()) {
       toast("새로고침할 활성 폴더가 없습니다.");
       return false;
     }
+    if (!remoteIds.isEmpty()
+        && DownloadService.isWifiOnlyEnabled(this)
+        && !DownloadService.isWifiOrUnmetered(this)) {
+      List<Long> allIds = new ArrayList<>(localIds.size() + remoteIds.size());
+      allIds.addAll(localIds);
+      allIds.addAll(remoteIds);
+      AlertDialog.Builder b =
+          dialog()
+              .setTitle("Wi-Fi 전용 모드")
+              .setMessage(
+                  "Wi-Fi 전용 모드가 켜져 있어 모바일 데이터에서 원격 폴더 새로고침을 보류했습니다.\n이번 한 번만 모바일 데이터로 진행할까요?")
+              .setPositiveButton("1회 허용", (d, w) -> scan(allIds))
+              .setNegativeButton("취소", null);
+      if (!localIds.isEmpty()) {
+        b.setNeutralButton("기기 폴더만 확인", (d, w) -> scan(localIds));
+      }
+      b.show();
+      return false;
+    }
+    List<Long> ids = new ArrayList<>(localIds.size() + remoteIds.size());
+    ids.addAll(localIds);
+    ids.addAll(remoteIds);
     scan(ids);
     return true;
   }
@@ -4775,12 +5135,28 @@ public final class Main extends Activity {
   }
 
   void shelves() {
+    List<String> customShelves = db.strings("SELECT name FROM shelves ORDER BY name");
     List<String> items = new ArrayList<>();
     items.add("전체 책장");
-    items.addAll(db.strings("SELECT name FROM shelves ORDER BY name"));
+    items.addAll(customShelves);
     int n = items.size();
+    int createIdx = items.size();
     items.add("새 책장 만들기");
-    if (!shelf.isEmpty()) items.add("현재 책장 이름 변경");
+    int renameIdx = -1;
+    int deleteCurrentIdx = -1;
+    int deletePickIdx = -1;
+    if (!shelf.isEmpty()) {
+      renameIdx = items.size();
+      items.add("현재 책장 이름 변경");
+      deleteCurrentIdx = items.size();
+      items.add("현재 책장 삭제");
+    } else if (!customShelves.isEmpty()) {
+      deletePickIdx = items.size();
+      items.add("책장 삭제…");
+    }
+    final int fRenameIdx = renameIdx;
+    final int fDeleteCurrentIdx = deleteCurrentIdx;
+    final int fDeletePickIdx = deletePickIdx;
     choices(
         "책장",
         items.toArray(new String[0]),
@@ -4791,25 +5167,18 @@ public final class Main extends Activity {
             selected = "";
             gridIndex = gridOffset = 0;
             renderNow(false);
-          } else
-            input(
-                i == n ? "새 책장" : "책장 이름 변경",
-                i == n ? "" : shelf,
-                s -> {
-                  if (s.isEmpty()) return;
-                  if (i != n && db.strings("SELECT name FROM shelves WHERE name=?", s).size() > 0) {
-                    toast("같은 이름의 책장이 있습니다.");
-                    return;
-                  }
-                  if (i == n) db.exec("INSERT OR IGNORE INTO shelves VALUES(?)", s);
-                  else {
-                    db.exec("UPDATE shelves SET name=? WHERE name=?", s, shelf);
-                    db.exec("UPDATE books SET shelf=? WHERE shelf=?", s, shelf);
-                  }
-                  shelf = s;
-                  selected = "";
-                  library(false);
-                });
+          } else if (i == createIdx) {
+            createOrRenameShelf(true);
+          } else if (i == fRenameIdx) {
+            createOrRenameShelf(false);
+          } else if (i == fDeleteCurrentIdx) {
+            confirmDeleteShelf(shelf);
+          } else if (i == fDeletePickIdx) {
+            choices(
+                "삭제할 책장 선택",
+                customShelves.toArray(new String[0]),
+                pick -> confirmDeleteShelf(customShelves.get(pick)));
+          }
         });
   }
 
@@ -5320,6 +5689,44 @@ public final class Main extends Activity {
     }
   }
 
+  void syncKeepScreenOn() {
+    boolean need =
+        loadingBook
+            || DownloadService.isRunning()
+            || (reader != null && prefs != null && prefs.getBoolean("readerKeepScreenOn", false));
+    if (need) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+  }
+
+  void applyReaderWindowOptions() {
+    syncKeepScreenOn();
+    if (reader != null && prefs != null && prefs.getBoolean("readerOrientationLock", false)) {
+      int orientMode = prefs.getInt("readerOrientationMode", 0);
+      setRequestedOrientation(
+          orientMode == 1
+              ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+              : ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);
+    } else {
+      setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+    }
+  }
+
+  void runWithWifiGuard(String actionLabel, Runnable onAllowed, Runnable onAllowedBypassWifi) {
+    if (!DownloadService.isWifiOnlyEnabled(this) || DownloadService.isWifiOrUnmetered(this)) {
+      onAllowed.run();
+      return;
+    }
+    dialog()
+        .setTitle("Wi-Fi 전용 모드")
+        .setMessage(
+            "Wi-Fi 전용 모드가 켜져 있어 모바일 데이터에서 "
+                + actionLabel
+                + "을(를) 보류했습니다.\n이번 한 번만 모바일 데이터로 진행할까요?")
+        .setPositiveButton("1회 허용", (d, w) -> onAllowedBypassWifi.run())
+        .setNegativeButton("취소", null)
+        .show();
+  }
+
   final DownloadService.Listener downloadListener =
       new DownloadService.Listener() {
         public void onDownloadProgress(int sessionId, String bannerText) {
@@ -5351,24 +5758,30 @@ public final class Main extends Activity {
           runOnUiThread(
               () -> {
                 if (isDestroyed() || !DownloadService.isCurrentSession(sessionId)) return;
+                boolean wasSilent = silentPrefetchSession;
+                silentPrefetchSession = false;
                 activeDownloadSession = 0;
-                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 if (batch) {
                   loadingBook = false;
+                  syncKeepScreenOn();
                   scanMessage =
                       DownloadService.isScanning() ? DownloadService.currentScanBanner() : "";
                   updateScanBanner();
                   if (reader == null) refreshRemoteEntries();
-                  toast(
-                      completedCount <= 1
-                          ? "휴대폰 보관함에 저장했습니다."
-                          : completedCount + "개 파일을 휴대폰 보관함에 저장했습니다.");
+                  if (!wasSilent || reader == null) {
+                    toast(
+                        completedCount <= 1
+                            ? "휴대폰 보관함에 저장했습니다."
+                            : completedCount + "개 파일을 휴대폰 보관함에 저장했습니다.");
+                  }
                 } else {
+                  syncKeepScreenOn();
                   Library.Book target = openBookId > 0 && db != null ? db.get(openBookId) : null;
                   if (target != null) {
                     openArchiveReady(target, requestId);
                   } else if (!openingReady) {
                     loadingBook = false;
+                    syncKeepScreenOn();
                     scanMessage =
                         DownloadService.isScanning() ? DownloadService.currentScanBanner() : "";
                     updateScanBanner();
@@ -5382,13 +5795,15 @@ public final class Main extends Activity {
           runOnUiThread(
               () -> {
                 if (isDestroyed() || !DownloadService.isCurrentSession(sessionId)) return;
+                boolean wasSilent = silentPrefetchSession;
+                silentPrefetchSession = false;
                 activeDownloadSession = 0;
                 loadingBook = false;
-                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                syncKeepScreenOn();
                 scanMessage = scanning.isEmpty() ? "" : "표지 확인 중…";
                 updateScanBanner();
                 if (reader == null) refreshRemoteEntries();
-                if (e instanceof InterruptedIOException) return;
+                if (e instanceof InterruptedIOException || (wasSilent && reader != null)) return;
                 if (e instanceof RemoteBooks.Incomplete) {
                   RemoteBooks.Incomplete x = (RemoteBooks.Incomplete) e;
                   alert(
@@ -5406,9 +5821,10 @@ public final class Main extends Activity {
                 if (isDestroyed()
                     || (sessionId != activeDownloadSession
                         && !DownloadService.isCurrentSession(sessionId))) return;
+                silentPrefetchSession = false;
                 activeDownloadSession = 0;
                 loadingBook = false;
-                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                syncKeepScreenOn();
                 scanMessage = scanning.isEmpty() ? "" : "표지 확인 중…";
                 updateScanBanner();
               });
@@ -5425,7 +5841,7 @@ public final class Main extends Activity {
     downloadCancelEpoch++;
     loadingBook = false;
     abortActiveDownload();
-    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    syncKeepScreenOn();
     scanMessage = scanning.isEmpty() ? "" : "표지 확인 중…";
     updateScanBanner();
   }
@@ -5441,13 +5857,32 @@ public final class Main extends Activity {
   /** 원격 책 여러 권을 열지 않고 백그라운드 포그라운드 서비스 대기열에 추가해 받아 둔다(기존 받기 취소 없음). */
   void prefetchRemoteBooks(List<Library.Book> targets) {
     if (targets == null || targets.isEmpty()) return;
-    maybeRequestNotificationPermission();
+    runWithWifiGuard(
+        "미리 받기",
+        () -> startPrefetchRemoteBooks(targets, false, false),
+        () -> startPrefetchRemoteBooks(targets, true, false));
+  }
+
+  void prefetchRemoteBooksSilent(Library.Book next) {
+    if (next == null) return;
+    startPrefetchRemoteBooks(Collections.singletonList(next), false, true);
+  }
+
+  private void startPrefetchRemoteBooks(
+      List<Library.Book> targets, boolean bypassWifiOnce, boolean silent) {
+    if (targets == null || targets.isEmpty()) return;
+    if (!silent) maybeRequestNotificationPermission();
     boolean alreadyRunning = DownloadService.isRunning();
     if (!alreadyRunning) {
+      silentPrefetchSession = silent;
       loadingBook = true;
-      getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-      scanMessage = "미리 받기를 시작합니다…";
-      if (reader == null) updateScanBanner();
+      syncKeepScreenOn();
+      if (!silent) {
+        scanMessage = "미리 받기를 시작합니다…";
+        if (reader == null) updateScanBanner();
+      }
+    } else if (!silent) {
+      silentPrefetchSession = false;
     }
     readerIO.execute(
         () -> {
@@ -5468,41 +5903,46 @@ public final class Main extends Activity {
                     if (isDestroyed()) return;
                     if (!DownloadService.isRunning()) {
                       loadingBook = false;
+                      syncKeepScreenOn();
                       scanMessage = scanning.isEmpty() ? "" : "표지 확인 중…";
                       updateScanBanner();
                     }
-                    toast("이미 모두 휴대폰 보관함에 있습니다.");
+                    if (!silent) toast("이미 모두 휴대폰 보관함에 있습니다.");
                   });
               return;
             }
             DownloadService.setListener(downloadListener);
-            DownloadService.EnqueueResult res = DownloadService.enqueueBatch(this, jobTargets);
+            DownloadService.EnqueueResult res =
+                DownloadService.enqueueBatch(this, jobTargets, bypassWifiOnce);
             activeDownloadSession = res.sessionId;
             runOnUiThread(
                 () -> {
                   if (isDestroyed()) return;
                   if (res.sessionId > 0) {
                     loadingBook = true;
-                    getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                    if (res.appended) {
-                      if (res.addedCount > 0) {
-                        toast(
-                            "대기열에 "
-                                + res.addedCount
-                                + "권 추가했습니다 (남은 "
-                                + DownloadService.queuedCount()
-                                + "권)");
-                      } else {
-                        toast("이미 다운로드 중이거나 대기열에 있습니다.");
+                    syncKeepScreenOn();
+                    if (!silent) {
+                      if (res.appended) {
+                        if (res.addedCount > 0) {
+                          toast(
+                              "대기열에 "
+                                  + res.addedCount
+                                  + "권 추가했습니다 (남은 "
+                                  + DownloadService.queuedCount()
+                                  + "권)");
+                        } else {
+                          toast("이미 다운로드 중이거나 대기열에 있습니다.");
+                        }
+                      } else if (res.addedCount > 1) {
+                        toast(res.addedCount + "권 미리 받기를 시작합니다.");
                       }
-                    } else if (res.addedCount > 1) {
-                      toast(res.addedCount + "권 미리 받기를 시작합니다.");
                     }
                   } else {
                     loadingBook = false;
+                    syncKeepScreenOn();
                     scanMessage = scanning.isEmpty() ? "" : "표지 확인 중…";
                     updateScanBanner();
-                    toast("이미 모두 휴대폰 보관함에 있습니다.");
+                    if (!silent) toast("이미 모두 휴대폰 보관함에 있습니다.");
                   }
                 });
           } catch (Exception e) {
@@ -5511,11 +5951,11 @@ public final class Main extends Activity {
                   if (isDestroyed()) return;
                   if (!DownloadService.isRunning()) {
                     loadingBook = false;
-                    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    syncKeepScreenOn();
                     scanMessage = scanning.isEmpty() ? "" : "표지 확인 중…";
                     updateScanBanner();
                   }
-                  alert("미리 받기 실패", Library.reason(e));
+                  if (!silent) alert("미리 받기 실패", Library.reason(e));
                 });
           }
         });
@@ -5529,6 +5969,18 @@ public final class Main extends Activity {
   }
 
   void open(Library.Book b) {
+    boolean needDownload = WebDav.isUrl(b.url) && !RemoteBooks.has(this, b.url);
+    if (needDownload) {
+      runWithWifiGuard(
+          "원격 책 다운로드",
+          () -> openInternal(b, false),
+          () -> openInternal(b, true));
+      return;
+    }
+    openInternal(b, false);
+  }
+
+  private void openInternal(Library.Book b, boolean bypassWifiOnce) {
     remember();
     resumeDismissed = false;
     int token = ++requestId;
@@ -5536,10 +5988,11 @@ public final class Main extends Activity {
     boolean needDownload = WebDav.isUrl(b.url) && !RemoteBooks.has(this, b.url);
     if (needDownload) {
       maybeRequestNotificationPermission();
+      silentPrefetchSession = false;
       loadingBook = true;
       scanMessage = reader != null ? volumeTitle(b) + " 받는 중…" : "책을 여는 중…";
       updateScanBanner();
-      getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+      syncKeepScreenOn();
       readerIO.execute(
           () -> {
             try {
@@ -5549,10 +6002,11 @@ public final class Main extends Activity {
               DownloadService.Target target =
                   new DownloadService.Target(b.id, b.url, volumeTitle(b), auth);
               if (token == requestId) {
-                activeDownloadSession = DownloadService.startSingle(this, target);
+                activeDownloadSession = DownloadService.startSingle(this, target, bypassWifiOnce);
               } else {
                 DownloadService.EnqueueResult res =
-                    DownloadService.enqueueBatch(this, Collections.singletonList(target));
+                    DownloadService.enqueueBatch(
+                        this, Collections.singletonList(target), bypassWifiOnce);
                 activeDownloadSession = res.sessionId;
               }
             } catch (Exception e) {
@@ -5561,7 +6015,7 @@ public final class Main extends Activity {
                     if (isDestroyed() || token != requestId) return;
                     if (!DownloadService.isRunning()) {
                       loadingBook = false;
-                      getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                      syncKeepScreenOn();
                       scanMessage = scanning.isEmpty() ? "" : "표지 확인 중…";
                       updateScanBanner();
                     }
@@ -5649,9 +6103,12 @@ public final class Main extends Activity {
                   b.done = finalDone;
                   syncBookInMemory(b);
                   reader = new Reader(this, a, b);
+                  DownloadService.activeReaderOuterUrl =
+                      WebDav.isUrl(b.url) ? RemoteBooks.outer(b.url) : "";
                   frame.addView(reader, -1, -1);
                   volumeHint = null;
                   clearReaderMenuRefs();
+                  applyReaderWindowOptions();
                   immersive();
                   showVolumeHintIfPending(b);
                   reader.save();
@@ -5687,8 +6144,7 @@ public final class Main extends Activity {
           } finally {
             runOnUiThread(
                 () -> {
-                  if (token == requestId && !isDestroyed() && !DownloadService.isRunning())
-                    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  if (token == requestId && !isDestroyed()) syncKeepScreenOn();
                 });
           }
         });
@@ -6279,12 +6735,68 @@ public final class Main extends Activity {
     readerStatus();
   }
 
+  void maybeAutoPrefetchNextVolume() {
+    if (reader == null || !DownloadService.isAutoPrefetchNextEnabled(this)) return;
+    int total = reader.count();
+    if (total <= 0) return;
+    int[] s = reader.spread(reader.page);
+    int reached = s.length > 0 ? s[s.length - 1] + 1 : reader.page + 1;
+    boolean nearEnd = reached * 100 >= total * 70 || (total <= 3 && reached >= total - 1);
+    if (!nearEnd) return;
+    List<Library.Book> group = seriesVolumesForReader(reader.book);
+    Library.Book next = null;
+    for (int i = 0; i + 1 < group.size(); i++) {
+      if (group.get(i).id == reader.book.id) {
+        next = group.get(i + 1);
+        break;
+      }
+    }
+    if (next == null || !WebDav.isUrl(next.url)) return;
+    if (sourceMode(next.source, next.url) != SOURCE_ON) return;
+    if (RemoteBooks.has(this, next.url) || DownloadService.isQueuedOrDownloading(next.url)) return;
+    if (DownloadService.isWifiOnlyEnabled(this) && !DownloadService.isWifiOrUnmetered(this)) return;
+    if (!autoPrefetchedIds.add(next.id)) return;
+    prefetchRemoteBooksSilent(next);
+  }
+
+  @Override
+  public boolean dispatchKeyEvent(KeyEvent event) {
+    if (reader != null
+        && settingsPage == SETTINGS_NONE
+        && touchZoneOverlay == null
+        && prefs != null
+        && prefs.getBoolean("volumeKeyTurn", false)) {
+      int code = event.getKeyCode();
+      boolean invert = prefs.getBoolean("volumeKeyInvert", false);
+      int dir = 0;
+      if (code == KeyEvent.KEYCODE_VOLUME_DOWN) dir = invert ? -1 : 1;
+      else if (code == KeyEvent.KEYCODE_VOLUME_UP) dir = invert ? 1 : -1;
+      else if (code == KeyEvent.KEYCODE_PAGE_DOWN
+          || code == KeyEvent.KEYCODE_SPACE
+          || code == KeyEvent.KEYCODE_MEDIA_NEXT) dir = 1;
+      else if (code == KeyEvent.KEYCODE_PAGE_UP || code == KeyEvent.KEYCODE_MEDIA_PREVIOUS) dir = -1;
+      else if (code == KeyEvent.KEYCODE_DPAD_LEFT) dir = reader.rtl ? 1 : -1;
+      else if (code == KeyEvent.KEYCODE_DPAD_RIGHT) dir = reader.rtl ? -1 : 1;
+      else if (code == KeyEvent.KEYCODE_DPAD_DOWN) dir = 1;
+      else if (code == KeyEvent.KEYCODE_DPAD_UP) dir = -1;
+      if (dir != 0) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN) reader.turnByKey(dir);
+        return true;
+      }
+    }
+    return super.dispatchKeyEvent(event);
+  }
+
   void readerStatus() {
+    maybeAutoPrefetchNextVolume();
     if (reader == null || overlay == null) return;
     int[] s = reader.spread(reader.page);
     directionButton.setText(reader.rtl ? "읽기 방향  ←" : "읽기 방향  →");
     directionButton.setContentDescription("읽기 방향  " + directionLabel(reader.rtl));
     String range = s.length == 1 ? "" + (s[0] + 1) : (s[0] + 1) + "–" + (s[1] + 1);
+    if (s.length == 1 && reader.isSplitPage(s[0])) {
+      range += " (" + (reader.splitStep + 1) + "/2)";
+    }
     indicator.setText(
         range
             + " / "
@@ -6654,9 +7166,6 @@ public final class Main extends Activity {
     volumeHintBookId = 0;
     boolean bgDownloading = DownloadService.isRunning();
     loadingBook = bgDownloading;
-    if (!bgDownloading) {
-      getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-    }
     scanMessage =
         bgDownloading
             ? DownloadService.currentBanner()
@@ -6667,6 +7176,8 @@ public final class Main extends Activity {
     syncBookInMemory(closedBook);
     reader.close();
     reader = null;
+    DownloadService.activeReaderOuterUrl = "";
+    applyReaderWindowOptions();
     clearReaderMenuRefs();
     if (groups.containsKey(closedGrp)) {
       rebuildEntry(closedGrp);
@@ -6691,13 +7202,13 @@ public final class Main extends Activity {
       loadingBook = true;
       scanMessage = DownloadService.currentBanner();
       updateScanBanner();
-      getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+      syncKeepScreenOn();
     } else {
       if (loadingBook && activeDownloadSession > 0) {
         activeDownloadSession = 0;
         loadingBook = false;
-        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
       }
+      syncKeepScreenOn();
       scanMessage =
           DownloadService.isScanning() ? DownloadService.currentScanBanner() : "";
       updateScanBanner();
@@ -6780,6 +7291,8 @@ public final class Main extends Activity {
       reader.saveSync();
       reader.close();
     }
+    DownloadService.activeReaderOuterUrl = "";
+    setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
     // 포그라운드 서비스로 실행 중인 백그라운드 다운로드·책 색인은 Activity가 내려가도 유지한다.
     DownloadService.setListener(null);
     DownloadService.setScanListener(null);

@@ -463,6 +463,17 @@ final class SettingsUi {
                 host.settingsDirty = true;
               });
 
+          addSwitchRow(
+              displayCard,
+              "안 읽음 필터 표시",
+              "보기 메뉴에 '안 읽음' 필터를 추가합니다",
+              host.showUnreadFilter(),
+              on -> {
+                host.prefs.edit().putBoolean("showUnreadFilter", on).apply();
+                if (!on && host.filter == 4) host.filter = 0;
+                host.settingsDirty = true;
+              });
+
           // ── 2. 저장공간 (파일시스템 stat 집계를 백그라운드에서 비동기 조회해 진입 멈춤을 없앤다) ──
           LinearLayout storageCard = section(content, "저장공간");
 
@@ -470,6 +481,46 @@ final class SettingsUi {
           final long[] latestCoverBytes = {-1L};
           RowViews storageRow =
               addActionRow(storageCard, "원격 보관함", "받아 둔 원격 책 관리", "…", host::remoteStorage);
+
+          boolean storageLimitOn = RemoteBooks.isStorageLimitEnabled(host);
+          addSwitchRow(
+              storageCard,
+              "보관함 용량 상한 자동 정리",
+              "상한 초과 시 오래된 책부터 정리 (읽는 중·즐겨찾기 보호)",
+              storageLimitOn,
+              on -> {
+                host.prefs
+                    .edit()
+                    .putBoolean(RemoteBooks.PREF_STORAGE_LIMIT_ENABLED, on)
+                    .apply();
+                host.refreshSettingsView();
+                if (on) host.enforceStorageLimitNow();
+              });
+
+          if (storageLimitOn) {
+            int curGb = RemoteBooks.storageLimitGb(host);
+            String[] gbLabels = new String[RemoteBooks.STORAGE_LIMIT_CHOICES_GB.length];
+            int gbIdx = 1;
+            for (int i = 0; i < gbLabels.length; i++) {
+              gbLabels[i] = RemoteBooks.STORAGE_LIMIT_CHOICES_GB[i] + "GB";
+              if (RemoteBooks.STORAGE_LIMIT_CHOICES_GB[i] == curGb) gbIdx = i;
+            }
+            addSegmentRow(
+                storageCard,
+                "보관함 용량 상한",
+                null,
+                gbLabels,
+                gbIdx,
+                idx -> {
+                  host.prefs
+                      .edit()
+                      .putInt(
+                          RemoteBooks.PREF_STORAGE_LIMIT_GB,
+                          RemoteBooks.STORAGE_LIMIT_CHOICES_GB[idx])
+                      .apply();
+                  host.enforceStorageLimitNow();
+                });
+          }
 
           RowViews tempRow =
               addActionRow(
@@ -614,31 +665,81 @@ final class SettingsUi {
                     });
               });
 
-          // ── 3. 폴더 및 서재 ──
+          // ── 3. 원격 · 다운로드 (신규 자동화 기능 기본 OFF) ──
+          LinearLayout remoteAutoCard = section(content, "원격 · 다운로드");
+
+          addSwitchRow(
+              remoteAutoCard,
+              "읽는 중 다음 권 자동 미리받기",
+              "현재 권을 70% 이상 읽으면 다음 원격 권을 미리 받아 둡니다",
+              DownloadService.isAutoPrefetchNextEnabled(host),
+              on ->
+                  host.prefs
+                      .edit()
+                      .putBoolean(DownloadService.PREF_AUTO_PREFETCH_NEXT, on)
+                      .apply());
+
+          addSwitchRow(
+              remoteAutoCard,
+              "Wi-Fi 전용 모드",
+              "모바일 데이터에서는 원격 다운로드·새로고침을 보류합니다",
+              DownloadService.isWifiOnlyEnabled(host),
+              on -> {
+                host.prefs.edit().putBoolean(DownloadService.PREF_WIFI_ONLY, on).apply();
+                DownloadService.onNetworkStateChanged(host);
+              });
+
+          addSwitchRow(
+              remoteAutoCard,
+              "네트워크 끊김 자동 재개",
+              "연결이 끊기면 보류했다가 네트워크 복구 시 자동으로 이어 받습니다",
+              DownloadService.isAutoResumeEnabled(host),
+              on -> {
+                host.prefs
+                    .edit()
+                    .putBoolean(DownloadService.PREF_AUTO_RESUME_NETWORK, on)
+                    .apply();
+                DownloadService.onNetworkStateChanged(host);
+              });
+
+          // ── 4. 폴더 및 서재 ──
           LinearLayout folderCard = section(content, "폴더 및 서재");
 
-          List<Library.Source> remoteSrcs =
-              host.db != null ? host.db.remoteSources() : Collections.emptyList();
+          List<Library.Source> allSrcs =
+              host.db != null ? host.db.allSources() : Collections.emptyList();
+          List<Library.Source> remoteSrcs = new ArrayList<>();
+          int localSmbCount = 0;
+          for (Library.Source s : allSrcs) {
+            if (WebDav.isUrl(s.url)) remoteSrcs.add(s);
+            else localSmbCount++;
+          }
           int activeRemote = 0, cachedOnlyRemote = 0;
           for (Library.Source s : remoteSrcs) {
             int m = host.sourceMode(s.id, s.url);
             if (m == Main.SOURCE_ON) activeRemote++;
             else if (m == Main.SOURCE_CACHED_ONLY) cachedOnlyRemote++;
           }
-          String remoteBadge;
-          String remoteSub;
-          if (remoteSrcs.isEmpty()) {
-            remoteBadge = "없음";
-            remoteSub = "PC · PikPak 연결 관리";
-          } else {
-            remoteBadge = activeRemote + "/" + remoteSrcs.size() + " 켜짐";
-            remoteSub =
+          String folderBadge;
+          String folderSub;
+          if (allSrcs.isEmpty()) {
+            folderBadge = "없음";
+            folderSub = "기기 · 공유 · PC · PikPak 연결 관리";
+          } else if (localSmbCount == 0) {
+            folderBadge = activeRemote + "/" + remoteSrcs.size() + " 켜짐";
+            folderSub =
                 cachedOnlyRemote > 0
                     ? "보관본만 " + cachedOnlyRemote + "개 · 폴더별 모드 관리"
                     : "PC · PikPak 모드 · 비밀번호";
+          } else if (remoteSrcs.isEmpty()) {
+            folderBadge = localSmbCount + "개 연결";
+            folderSub = "기기 · Windows 공유 폴더 관리";
+          } else {
+            folderBadge = "총 " + allSrcs.size() + "개";
+            folderSub =
+                "기기·공유 " + localSmbCount + "개 · 원격 " + activeRemote + "/" + remoteSrcs.size() + " 켜짐";
           }
           addActionRow(
-              folderCard, "원격 폴더", remoteSub, remoteBadge, host::openRemoteSourcesSettings);
+              folderCard, "연결된 폴더", folderSub, folderBadge, host::openRemoteSourcesSettings);
 
           addActionRow(
               folderCard, "폴더 · 파일 추가", "기기 · 공유 · PC · PikPak", null, host::addMenu);
@@ -654,7 +755,7 @@ final class SettingsUi {
               });
 
           String shelfName = host.shelf.isEmpty() ? "전체 책장" : host.shelf;
-          addActionRow(folderCard, "책장 관리", "책장 추가 · 이름 변경", shelfName, host::shelves);
+          addActionRow(folderCard, "책장 관리", "책장 추가 · 이름 변경 · 삭제", shelfName, host::shelves);
 
           addActionRow(
               folderCard,
@@ -697,6 +798,20 @@ final class SettingsUi {
                       }
                     });
               });
+
+          addActionRow(
+              folderCard,
+              "서재 백업 내보내기 (JSON)",
+              "읽은 위치·완독·별점·즐겨찾기·책장·책갈피·정렬 저장",
+              null,
+              host::startBackupExport);
+
+          addActionRow(
+              folderCard,
+              "서재 백업 복원 (JSON)",
+              "저장해 둔 JSON 백업에서 서재 기록을 매칭 복원합니다",
+              null,
+              host::startBackupImport);
 
           // ── 4. 앱 정보 ──
           LinearLayout appCard = section(content, "앱 정보");
@@ -815,58 +930,41 @@ final class SettingsUi {
     card.addView(block, -1, -2);
   }
 
-  /** 2) 원격 폴더 관리 화면 (PC 원격 · PikPak 폴더별 카드형 관리). */
+  /** 2) 연결된 폴더 통합 관리 화면 (기기 폴더 · Windows 공유 SMB · PC 원격 · PikPak 카드형 관리). */
   View buildRemoteSourcesSettings(int scrollY) {
     return shell(
-        "원격 폴더 관리",
+        "연결된 폴더 관리",
         host::backFromRemoteSources,
         bar -> {
-          ToolsIcon addBtn = new ToolsIcon(host, "add", host.ink, "원격 폴더 추가");
-          addBtn.setOnClickListener(
-              v ->
-                  host.choices(
-                      "원격 폴더 추가",
-                      new String[] {"PikPak 폴더 연결 (PC 꺼져도 사용)", "PC 원격 폴더 연결"},
-                      i -> {
-                        if (i == 0) host.pikpak();
-                        else host.remote();
-                      }));
+          ToolsIcon addBtn = new ToolsIcon(host, "add", host.ink, "폴더 추가");
+          addBtn.setOnClickListener(v -> host.addMenu());
           bar.addView(addBtn, host.dp(44), host.dp(44));
         },
         content -> {
           List<Library.Source> list =
-              host.db != null ? host.db.remoteSources() : Collections.emptyList();
+              host.db != null ? host.db.allSources() : Collections.emptyList();
 
           if (list.isEmpty()) {
             LinearLayout empty = host.col();
             empty.setBackground(cardShape());
             empty.setPadding(host.dp(20), host.dp(24), host.dp(20), host.dp(20));
-            TextView t = host.label("연결된 원격 폴더가 없습니다", 16, host.ink, true);
+            TextView t = host.label("연결된 폴더가 없습니다", 16, host.ink, true);
             empty.addView(t);
             TextView sub =
                 host.label(
-                    "PC 원격 폴더나 PikPak 특정 폴더를 연결하면 휴대폰 용량을 아끼면서 책을 읽을 수 있습니다.",
+                    "기기 폴더, Windows 공유, PC 원격 폴더, PikPak 폴더를 연결해 만화를 불러올 수 있습니다.",
                     13,
                     host.muted,
                     false);
             sub.setPadding(0, host.dp(6), 0, host.dp(18));
             empty.addView(sub);
 
-            TextView pikBtn = host.label("PikPak 폴더 연결", 14, activePillText(), true);
-            pikBtn.setGravity(Gravity.CENTER);
-            pikBtn.setPadding(host.dp(16), host.dp(12), host.dp(16), host.dp(12));
-            pikBtn.setBackground(pillShape(host.accent, 12));
-            pikBtn.setOnClickListener(v -> host.pikpak());
-            empty.addView(pikBtn, new LinearLayout.LayoutParams(-1, -2));
-
-            TextView pcBtn = host.label("PC 원격 폴더 연결", 14, host.ink, true);
-            pcBtn.setGravity(Gravity.CENTER);
-            pcBtn.setPadding(host.dp(16), host.dp(12), host.dp(16), host.dp(12));
-            pcBtn.setBackground(outlinePill(cardStroke(), 12));
-            pcBtn.setOnClickListener(v -> host.remote());
-            LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(-1, -2);
-            plp.topMargin = host.dp(10);
-            empty.addView(pcBtn, plp);
+            TextView addAnyBtn = host.label("폴더 · 파일 추가", 14, activePillText(), true);
+            addAnyBtn.setGravity(Gravity.CENTER);
+            addAnyBtn.setPadding(host.dp(16), host.dp(12), host.dp(16), host.dp(12));
+            addAnyBtn.setBackground(pillShape(host.accent, 12));
+            addAnyBtn.setOnClickListener(v -> host.addMenu());
+            empty.addView(addAnyBtn, new LinearLayout.LayoutParams(-1, -2));
 
             LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(-1, -2);
             elp.topMargin = host.dp(12);
@@ -874,17 +972,27 @@ final class SettingsUi {
             return;
           }
 
-          TextView hint =
-              host.label(
-                  "PC가 꺼져 있거나 PikPak이 일반 상태일 때는 해당 폴더를 '보관본만'으로 바꾸면 오류 없이 받아 둔 책만 볼 수 있습니다.",
-                  12,
-                  host.muted,
-                  false);
-          hint.setPadding(host.dp(6), host.dp(6), host.dp(6), host.dp(10));
-          content.addView(hint, -1, -2);
+          boolean hasRemote = false;
+          for (Library.Source s : list) {
+            if (WebDav.isUrl(s.url)) {
+              hasRemote = true;
+              break;
+            }
+          }
+          if (hasRemote) {
+            TextView hint =
+                host.label(
+                    "PC가 꺼져 있거나 PikPak이 일반 상태일 때는 해당 폴더를 '보관본만'으로 바꾸면 오류 없이 받아 둔 책만 볼 수 있습니다.",
+                    12,
+                    host.muted,
+                    false);
+            hint.setPadding(host.dp(6), host.dp(6), host.dp(6), host.dp(10));
+            content.addView(hint, -1, -2);
+          }
 
           for (Library.Source src : list) {
-            content.addView(buildRemoteSourceCard(src));
+            if (WebDav.isUrl(src.url)) content.addView(buildRemoteSourceCard(src));
+            else content.addView(buildLocalOrSmbSourceCard(src));
           }
 
           // 하단 빠른 추가 버튼 행
@@ -893,27 +1001,109 @@ final class SettingsUi {
           arLp.topMargin = host.dp(14);
           addRow.setLayoutParams(arLp);
 
+          TextView addAny = host.label("+ 기기·공유 추가", 13, host.ink, true);
+          addAny.setGravity(Gravity.CENTER);
+          addAny.setPadding(host.dp(10), host.dp(12), host.dp(10), host.dp(12));
+          addAny.setBackground(cardShape());
+          addAny.setOnClickListener(v -> host.addMenu());
+          LinearLayout.LayoutParams p0 = new LinearLayout.LayoutParams(0, -2, 1);
+          p0.rightMargin = host.dp(6);
+          addRow.addView(addAny, p0);
+
           TextView addPik = host.label("+ PikPak 추가", 13, host.accent, true);
           addPik.setGravity(Gravity.CENTER);
-          addPik.setPadding(host.dp(12), host.dp(12), host.dp(12), host.dp(12));
+          addPik.setPadding(host.dp(10), host.dp(12), host.dp(10), host.dp(12));
           addPik.setBackground(cardShape());
           addPik.setOnClickListener(v -> host.pikpak());
           LinearLayout.LayoutParams p1 = new LinearLayout.LayoutParams(0, -2, 1);
           p1.rightMargin = host.dp(6);
           addRow.addView(addPik, p1);
 
-          TextView addPc = host.label("+ PC 원격 추가", 13, host.ink, true);
+          TextView addPc = host.label("+ PC 원격", 13, host.ink, true);
           addPc.setGravity(Gravity.CENTER);
-          addPc.setPadding(host.dp(12), host.dp(12), host.dp(12), host.dp(12));
+          addPc.setPadding(host.dp(10), host.dp(12), host.dp(10), host.dp(12));
           addPc.setBackground(cardShape());
           addPc.setOnClickListener(v -> host.remote());
-          LinearLayout.LayoutParams p2 = new LinearLayout.LayoutParams(0, -2, 1);
-          p2.leftMargin = host.dp(6);
-          addRow.addView(addPc, p2);
+          addRow.addView(addPc, new LinearLayout.LayoutParams(0, -2, 1));
 
           content.addView(addRow);
         },
         scrollY);
+  }
+
+  private View buildLocalOrSmbSourceCard(Library.Source src) {
+    boolean isSmb = Library.sourceKind(src.url) == Library.SOURCE_SMB;
+    int count = host.db.sourceBookCount(src.id);
+    boolean permOk = isSmb || host.hasLocalSourcePermission(src.url);
+
+    LinearLayout card = host.col();
+    card.setBackground(cardShape());
+    card.setPadding(host.dp(16), host.dp(14), host.dp(16), host.dp(12));
+    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
+    clp.topMargin = host.dp(10);
+    card.setLayoutParams(clp);
+
+    LinearLayout top = host.row();
+    TextView kind = host.label(isSmb ? "Windows 공유" : "기기 폴더", 11, activePillText(), true);
+    kind.setPadding(host.dp(8), host.dp(3), host.dp(8), host.dp(3));
+    kind.setBackground(pillShape(isSmb ? (host.dark ? 0xff4c7c66 : 0xff2e6b4f) : host.muted, 8));
+    top.addView(kind);
+
+    TextView title = host.label(Library.sourceDisplayName(src.url), 15, host.ink, true);
+    host.one(title);
+    LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, -2, 1);
+    tlp.leftMargin = host.dp(8);
+    tlp.rightMargin = host.dp(8);
+    top.addView(title, tlp);
+
+    top.addView(host.label(count + "권", 12, host.muted, true));
+    card.addView(top, -1, -2);
+
+    String statusText;
+    if (isSmb) {
+      statusText = src.user.isEmpty() ? "익명 또는 저장된 공유 계정" : "계정: " + src.user;
+    } else {
+      statusText = permOk ? "저장소 읽기 권한 정상" : "접근 권한이 만료되었습니다 · 권한 재승인을 눌러 주세요";
+    }
+    TextView desc = host.label(statusText, 12, permOk ? host.muted : dangerColor(), false);
+    desc.setPadding(0, host.dp(8), 0, host.dp(4));
+    card.addView(desc, -1, -2);
+
+    View line = new View(host);
+    line.setBackgroundColor(dividerColor());
+    LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-1, host.dp(1));
+    dlp.topMargin = host.dp(8);
+    dlp.bottomMargin = host.dp(4);
+    card.addView(line, dlp);
+
+    LinearLayout actions = host.row();
+    actions.addView(
+        smallCardAction(
+            "다시 읽기",
+            host.ink,
+            () -> {
+              host.closeSettings();
+              host.scan(Collections.singletonList(src.id));
+            }),
+        new LinearLayout.LayoutParams(0, -2, 1));
+    if (isSmb) {
+      actions.addView(
+          smallCardAction("계정 수정", host.ink, () -> host.editSourceAuthDialog(src)),
+          new LinearLayout.LayoutParams(0, -2, 1));
+    } else {
+      actions.addView(
+          smallCardAction(
+              "권한 재승인",
+              permOk ? host.ink : host.accent,
+              () -> host.regrantLocalSourcePermission(src)),
+          new LinearLayout.LayoutParams(0, -2, 1));
+    }
+    actions.addView(
+        smallCardAction("연결 해제", dangerColor(), () -> host.confirmRemoveSource(src)),
+        new LinearLayout.LayoutParams(0, -2, 1));
+    card.addView(actions, -1, -2);
+
+    return card;
   }
 
   private View buildRemoteSourceCard(Library.Source src) {
@@ -1106,7 +1296,104 @@ final class SettingsUi {
                 r.optionsChanged();
               });
 
-          // ── 2. 넘김 및 이동 ──
+          addSwitchRow(
+              viewCard,
+              "여백 자동 자르기",
+              "스캔본 상하좌우의 흰·검은 여백을 자동으로 줄여 크게 봅니다",
+              host.prefs.getBoolean("autoCropMargin", false),
+              on -> {
+                host.prefs.edit().putBoolean("autoCropMargin", on).apply();
+                r.optionsChanged();
+              });
+
+          addSwitchRow(
+              viewCard,
+              "양면 스캔 자동 반쪽 분할",
+              "한 쪽 보기에서 가로로 긴 양면 페이지를 읽기 방향대로 반씩 나눠 봅니다",
+              host.prefs.getBoolean("splitWidePages", false),
+              on -> {
+                host.prefs.edit().putBoolean("splitWidePages", on).apply();
+                r.optionsChanged();
+              });
+
+          // ── 2. 화질 및 화면 (신규 기능 기본 OFF) ──
+          LinearLayout screenCard = section(content, "화질 및 화면");
+
+          boolean filterOn = host.prefs.getBoolean("imageFilterEnabled", false);
+          addSwitchRow(
+              screenCard,
+              "화질 · 야간 필터",
+              "스캔본 선명화, 야간 따뜻한 색감, 다크 반전 필터를 적용합니다",
+              filterOn,
+              on -> {
+                host.prefs.edit().putBoolean("imageFilterEnabled", on).apply();
+                r.optionsChanged();
+                host.refreshSettingsView();
+              });
+
+          if (filterOn) {
+            int fMode = Math.max(0, Math.min(2, host.prefs.getInt("imageFilterMode", 0)));
+            addSegmentRow(
+                screenCard,
+                "필터 종류",
+                null,
+                new String[] {"선명화", "야간 따뜻함", "다크 반전"},
+                fMode,
+                idx -> {
+                  host.prefs.edit().putInt("imageFilterMode", idx).apply();
+                  r.optionsChanged();
+                });
+
+            int fStrength = Math.max(0, Math.min(2, host.prefs.getInt("imageFilterStrength", 1)));
+            addSegmentRow(
+                screenCard,
+                "필터 강도",
+                null,
+                new String[] {"약하게", "보통", "강하게"},
+                fStrength,
+                idx -> {
+                  host.prefs.edit().putInt("imageFilterStrength", idx).apply();
+                  r.optionsChanged();
+                });
+          }
+
+          boolean orientLockOn = host.prefs.getBoolean("readerOrientationLock", false);
+          addSwitchRow(
+              screenCard,
+              "화면 방향 잠금",
+              "읽기 화면에서 세로 또는 가로 방향으로 고정합니다",
+              orientLockOn,
+              on -> {
+                host.prefs.edit().putBoolean("readerOrientationLock", on).apply();
+                host.applyReaderWindowOptions();
+                host.refreshSettingsView();
+              });
+
+          if (orientLockOn) {
+            int oMode = Math.max(0, Math.min(1, host.prefs.getInt("readerOrientationMode", 0)));
+            addSegmentRow(
+                screenCard,
+                "고정 방향",
+                null,
+                new String[] {"세로 고정", "가로 고정"},
+                oMode,
+                idx -> {
+                  host.prefs.edit().putInt("readerOrientationMode", idx).apply();
+                  host.applyReaderWindowOptions();
+                });
+          }
+
+          addSwitchRow(
+              screenCard,
+              "읽기 중 화면 꺼짐 방지",
+              "만화를 읽는 동안 화면이 자동으로 꺼지지 않게 유지합니다",
+              host.prefs.getBoolean("readerKeepScreenOn", false),
+              on -> {
+                host.prefs.edit().putBoolean("readerKeepScreenOn", on).apply();
+                host.applyReaderWindowOptions();
+              });
+
+          // ── 3. 넘김 및 이동 ──
           LinearLayout navCard = section(content, "넘김 및 이동");
 
           int dragEff = Math.max(0, Math.min(2, host.prefs.getInt("effect", 0)));
@@ -1132,6 +1419,26 @@ final class SettingsUi {
                 host.prefs.edit().putInt("tapEffect", idx).apply();
                 r.optionsChanged();
               });
+
+          boolean volKeyOn = host.prefs.getBoolean("volumeKeyTurn", false);
+          addSwitchRow(
+              navCard,
+              "볼륨키 · 리모컨으로 넘기기",
+              "볼륨 버튼, 블루투스 리모컨, 키보드 방향키로 페이지를 넘깁니다",
+              volKeyOn,
+              on -> {
+                host.prefs.edit().putBoolean("volumeKeyTurn", on).apply();
+                host.refreshSettingsView();
+              });
+
+          if (volKeyOn) {
+            addSwitchRow(
+                navCard,
+                "볼륨키 방향 반전",
+                "켜면 볼륨 올리기가 다음 페이지, 내리기가 이전 페이지로 동작합니다",
+                host.prefs.getBoolean("volumeKeyInvert", false),
+                on -> host.prefs.edit().putBoolean("volumeKeyInvert", on).apply());
+          }
 
           addSwitchRow(
               navCard,
@@ -1560,6 +1867,44 @@ final class SettingsUi {
                 host.rebuildEntry(b.grp);
                 host.settingsDirty = true;
               });
+
+          if (inSeriesDetail && group.size() > 1) {
+            List<Library.Book> sortedGrp = new ArrayList<>(group);
+            Order.sortBooks(sortedGrp);
+            int curPos = -1;
+            for (int i = 0; i < sortedGrp.size(); i++) {
+              if (sortedGrp.get(i).id == b.id) {
+                curPos = i;
+                break;
+              }
+            }
+            if (curPos >= 0) {
+              addActionRow(
+                  stateCard,
+                  "이 권까지 일괄 완독",
+                  "1권부터 현재 권까지 한 번에 완독으로 표시합니다",
+                  "1~" + (curPos + 1) + "권",
+                  () -> host.markReadUpTo(b));
+            }
+          }
+
+          boolean anyReadHistory = false;
+          for (Library.Book item : group) {
+            if (item.done || item.opened > 0 || item.page > 0) {
+              anyReadHistory = true;
+              break;
+            }
+          }
+          if (anyReadHistory) {
+            addActionRow(
+                stateCard,
+                "시리즈 전체 미독 초기화",
+                "이 작품의 모든 권을 안 읽은 상태로 되돌립니다",
+                null,
+                dangerColor(),
+                dangerColor(),
+                () -> host.confirmResetSeriesReadState(b));
+          }
 
           addActionRow(
               stateCard,

@@ -187,6 +187,61 @@ final class Library extends SQLiteOpenHelper {
     }
   }
 
+  static final int SOURCE_LOCAL = 0, SOURCE_SMB = 1, SOURCE_PC = 2, SOURCE_PIKPAK = 3;
+
+  static int sourceKind(String url) {
+    if (url == null || url.isEmpty()) return SOURCE_LOCAL;
+    if (WebDav.isPikPak(url)) return SOURCE_PIKPAK;
+    if (WebDav.isUrl(url)) return SOURCE_PC;
+    if (url.startsWith("smb://")) return SOURCE_SMB;
+    return SOURCE_LOCAL;
+  }
+
+  static String sourceDisplayName(String url) {
+    if (url == null || url.isEmpty()) return "알 수 없는 폴더";
+    if (WebDav.isUrl(url)) return WebDav.displayName(url);
+    if (url.startsWith("smb://")) {
+      String stripped = url.substring("smb://".length()).replaceAll("/+$", "");
+      return stripped.isEmpty() ? "Windows 공유" : stripped;
+    }
+    try {
+      Uri uri = Uri.parse(url);
+      String docId = null;
+      if (DocumentsContract.isTreeUri(uri)) {
+        docId = DocumentsContract.getTreeDocumentId(uri);
+      } else {
+        docId = Uri.decode(uri.getLastPathSegment());
+      }
+      if (docId != null && !docId.isEmpty()) {
+        if (docId.startsWith("primary:")) {
+          String rel = docId.substring("primary:".length());
+          return rel.isEmpty() ? "내장 저장소" : "내장 저장소/" + rel;
+        }
+        int colon = docId.indexOf(':');
+        if (colon > 0 && colon + 1 < docId.length()) {
+          return docId.substring(0, colon) + "/" + docId.substring(colon + 1);
+        }
+        return docId;
+      }
+    } catch (Exception ignored) {
+    }
+    return Uri.decode(url);
+  }
+
+  List<Source> allSources() {
+    List<Source> out = new ArrayList<>();
+    try (Cursor c =
+        getReadableDatabase().rawQuery("SELECT id,url,user FROM sources ORDER BY id", null)) {
+      while (c.moveToNext())
+        out.add(
+            new Source(
+                c.getLong(0),
+                c.getString(1) == null ? "" : c.getString(1),
+                c.getString(2) == null ? "" : c.getString(2)));
+    }
+    return out;
+  }
+
   List<Source> remoteSources() {
     List<Source> out = new ArrayList<>();
     try (Cursor c =
@@ -202,6 +257,47 @@ final class Library extends SQLiteOpenHelper {
                 c.getString(2) == null ? "" : c.getString(2)));
     }
     return out;
+  }
+
+  void deleteShelf(String name) {
+    if (name == null || name.isEmpty()) return;
+    SQLiteDatabase database = getWritableDatabase();
+    database.beginTransactionNonExclusive();
+    try {
+      database.execSQL("UPDATE books SET shelf='' WHERE shelf=?", new Object[] {name});
+      database.execSQL("DELETE FROM shelves WHERE name=?", new Object[] {name});
+      database.setTransactionSuccessful();
+    } finally {
+      database.endTransaction();
+    }
+  }
+
+  /** 지정한 권 ID 목록을 일괄 완독 처리한다. */
+  void markBooksDone(Collection<Long> ids) {
+    if (ids == null || ids.isEmpty()) return;
+    SQLiteDatabase database = getWritableDatabase();
+    database.beginTransactionNonExclusive();
+    try {
+      SQLiteStatement stmt = database.compileStatement("UPDATE books SET done=1 WHERE id=?");
+      try {
+        for (Long id : ids) {
+          if (id == null) continue;
+          stmt.bindLong(1, id);
+          stmt.executeUpdateDelete();
+        }
+      } finally {
+        stmt.close();
+      }
+      database.setTransactionSuccessful();
+    } finally {
+      database.endTransaction();
+    }
+  }
+
+  /** 시리즈 전체의 읽은 위치·완독 상태를 미독으로 초기화한다. */
+  void resetSeriesReadState(String grp) {
+    if (grp == null || grp.isEmpty()) return;
+    exec("UPDATE books SET done=0,opened=0,page=0 WHERE grp=?", grp);
   }
 
   Source source(long id) {

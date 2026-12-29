@@ -492,6 +492,123 @@ final class RemoteBooks {
     }
   }
 
+  static final String PREF_STORAGE_LIMIT_ENABLED = "storageLimitEnabled";
+  static final String PREF_STORAGE_LIMIT_GB = "storageLimitGb";
+  static final int[] STORAGE_LIMIT_CHOICES_GB = {2, 5, 10, 20};
+  static final int STORAGE_LIMIT_DEFAULT_GB = 5;
+
+  static boolean isStorageLimitEnabled(Context ctx) {
+    return ctx != null
+        && ctx.getSharedPreferences("options", 0).getBoolean(PREF_STORAGE_LIMIT_ENABLED, false);
+  }
+
+  static int storageLimitGb(Context ctx) {
+    if (ctx == null) return STORAGE_LIMIT_DEFAULT_GB;
+    int v = ctx.getSharedPreferences("options", 0).getInt(PREF_STORAGE_LIMIT_GB, STORAGE_LIMIT_DEFAULT_GB);
+    for (int c : STORAGE_LIMIT_CHOICES_GB) if (c == v) return v;
+    return STORAGE_LIMIT_DEFAULT_GB;
+  }
+
+  static final class EvictResult {
+    final int deletedCount;
+    final long freedBytes;
+
+    EvictResult(int deletedCount, long freedBytes) {
+      this.deletedCount = deletedCount;
+      this.freedBytes = freedBytes;
+    }
+  }
+
+  private static final class EvictCandidate {
+    final String fileName;
+    final long bytes;
+    final int priority; // 0 = orphan/missing, 1 = done, 2 = unopened
+    final long sortTime;
+
+    EvictCandidate(String fileName, long bytes, int priority, long sortTime) {
+      this.fileName = fileName;
+      this.bytes = bytes;
+      this.priority = priority;
+      this.sortTime = sortTime;
+    }
+  }
+
+  /**
+   * 원격 보관함이 설정된 용량 상한을 초과하면 오래된 파일부터 자동 정리한다.
+   * 읽는 중(opened>0 && !done)·즐겨찾기(fav)·현재 열려 있는 책·다운로드 대기열은 항상 보호한다.
+   */
+  static EvictResult enforceStorageLimit(
+      Context ctx, Library db, long limitBytes, Collection<String> protectedOuterUrls) {
+    if (ctx == null || limitBytes <= 0L) return new EvictResult(0, 0L);
+    long[] curUsage = usage(ctx);
+    long totalBytes = curUsage[1];
+    if (totalBytes <= limitBytes) return new EvictResult(0, 0L);
+
+    Set<String> protectedFiles = new HashSet<>();
+    if (protectedOuterUrls != null) {
+      for (String u : protectedOuterUrls) {
+        if (u != null && !u.isEmpty()) protectedFiles.add(fileName(u));
+      }
+    }
+    String readerUrl = DownloadService.activeReaderOuterUrl;
+    if (readerUrl != null && !readerUrl.isEmpty()) protectedFiles.add(fileName(readerUrl));
+
+    Map<String, List<Library.Book>> booksByFile = new HashMap<>();
+    if (db != null) {
+      for (Library.Book b : db.allRemoteBooks()) {
+        if (b.missing) continue;
+        booksByFile.computeIfAbsent(fileName(b.url), k -> new ArrayList<>(1)).add(b);
+      }
+    }
+
+    List<Item> items = list(ctx);
+    List<EvictCandidate> candidates = new ArrayList<>();
+    for (Item item : items) {
+      if (!item.complete) continue;
+      if (protectedFiles.contains(item.fileName)) continue;
+      if (DownloadService.isFileQueuedOrDownloading(item.fileName)) continue;
+      List<Library.Book> linked = booksByFile.get(item.fileName);
+      if (linked == null || linked.isEmpty()) {
+        candidates.add(new EvictCandidate(item.fileName, item.bytes, 0, item.modified));
+        continue;
+      }
+      boolean isProtected = false;
+      boolean allDone = true;
+      long latestOpened = 0L;
+      for (Library.Book b : linked) {
+        if (b.fav || (b.opened > 0 && !b.done)) {
+          isProtected = true;
+          break;
+        }
+        if (!b.done) allDone = false;
+        if (b.opened > latestOpened) latestOpened = b.opened;
+      }
+      if (isProtected) continue;
+      int priority = allDone ? 1 : 2;
+      long sortTime = latestOpened > 0L ? latestOpened : item.modified;
+      candidates.add(new EvictCandidate(item.fileName, item.bytes, priority, sortTime));
+    }
+
+    candidates.sort(
+        (a, b) -> {
+          int c = Integer.compare(a.priority, b.priority);
+          return c != 0 ? c : Long.compare(a.sortTime, b.sortTime);
+        });
+
+    int deleted = 0;
+    long freed = 0L;
+    for (EvictCandidate cand : candidates) {
+      if (totalBytes <= limitBytes) break;
+      if (DownloadService.isFileQueuedOrDownloading(cand.fileName)) continue;
+      if (delete(ctx, cand.fileName)) {
+        deleted++;
+        freed += cand.bytes;
+        totalBytes = Math.max(0L, totalBytes - cand.bytes);
+      }
+    }
+    return new EvictResult(deleted, freed);
+  }
+
   private static Request.Builder request(String url, String auth) {
     Request.Builder r = new Request.Builder().url(url).header("Accept-Encoding", "identity");
     if (!auth.isEmpty()) r.header("Authorization", auth);
