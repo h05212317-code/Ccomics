@@ -5,6 +5,9 @@ import android.graphics.*;
 import android.graphics.drawable.GradientDrawable;
 import android.view.*;
 import android.widget.*;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 
 /**
  * 리더 위 전체 화면에 왼쪽·가운데·오른쪽 터치 영역과 경계선을 한눈에 표시하고,
@@ -120,14 +123,22 @@ final class TouchZoneOverlay extends FrameLayout {
     barLp.setMargins(dp(16), dp(16), dp(16), dp(18));
     addView(controls, barLp);
 
-    setOnApplyWindowInsetsListener(
-        (v, insets) -> {
-          Insets nav = insets.getInsets(WindowInsets.Type.navigationBars());
+    ViewCompat.setOnApplyWindowInsetsListener(
+        this,
+        (v, windowInsets) -> {
+          Insets safe =
+              Insets.max(
+                  windowInsets.getInsets(
+                      WindowInsetsCompat.Type.systemBars()
+                          | WindowInsetsCompat.Type.displayCutout()),
+                  windowInsets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.systemBars()));
           LayoutParams lp = (LayoutParams) controls.getLayoutParams();
-          lp.bottomMargin = dp(18) + nav.bottom;
+          lp.leftMargin = dp(16) + safe.left;
+          lp.rightMargin = dp(16) + safe.right;
+          lp.bottomMargin = dp(18) + safe.bottom;
           controls.setLayoutParams(lp);
           canvas.invalidate();
-          return insets;
+          return windowInsets;
         });
 
     updateReadout();

@@ -321,7 +321,18 @@ final class Library extends SQLiteOpenHelper {
     if (WebDav.isUrl(b.url)) {
       if (RemoteBooks.has(ctx, b.url))
         return new Archive(ctx, RemoteBooks.localAddress(ctx, b.url), null);
-      return Archive.openQuick(ctx, b.url, httpAuth(b.source), b.size);
+      long knownSize = b.size;
+      int split = b.url.indexOf(Archive.NESTED);
+      if (split >= 0) {
+        knownSize = -1L;
+        String outerUrl = b.url.substring(0, split);
+        try (Cursor c =
+            getReadableDatabase()
+                .rawQuery("SELECT size FROM books WHERE url=?", new String[] {outerUrl})) {
+          if (c.moveToFirst() && c.getLong(0) > 0) knownSize = c.getLong(0);
+        }
+      }
+      return Archive.openQuick(ctx, b.url, httpAuth(b.source), knownSize);
     }
     return open(b);
   }
@@ -379,9 +390,19 @@ final class Library extends SQLiteOpenHelper {
     default void progress(int done, int total) {}
   }
 
+  private static boolean isScanCancelled(java.util.concurrent.atomic.AtomicBoolean cancelled) {
+    return cancelled != null && cancelled.get();
+  }
+
   /** WebDAV 하위 폴더들을 병렬 탐색해 초기 색인 목록 수집 지연을 줄인다(다운로드 중에는 양보). */
-  private void scanWebDavTree(String rootUrl, String auth, IndexBatch batch) throws Exception {
-    final int workers = 8;
+  private void scanWebDavTree(
+      String rootUrl,
+      String auth,
+      IndexBatch batch,
+      boolean pikpak,
+      java.util.concurrent.atomic.AtomicBoolean cancelled)
+      throws Exception {
+    final int workers = pikpak ? 4 : 8;
     final ArrayDeque<String> queue = new ArrayDeque<>();
     final HashSet<String> visited = new HashSet<>();
     final java.util.concurrent.atomic.AtomicReference<Exception> failure =
@@ -396,23 +417,29 @@ final class Library extends SQLiteOpenHelper {
         pool.execute(
             () -> {
               while (true) {
+                if (isScanCancelled(cancelled)) return;
                 DownloadService.waitIfDownloadActive();
+                if (isScanCancelled(cancelled)) return;
                 String parent;
                 synchronized (lock) {
-                  while (queue.isEmpty() && active[0] > 0 && failure.get() == null) {
+                  while (queue.isEmpty()
+                      && active[0] > 0
+                      && failure.get() == null
+                      && !isScanCancelled(cancelled)) {
                     try {
-                      lock.wait();
+                      lock.wait(250L);
                     } catch (InterruptedException e) {
                       return;
                     }
                   }
-                  if (failure.get() != null || queue.isEmpty()) return;
+                  if (failure.get() != null || isScanCancelled(cancelled) || queue.isEmpty()) return;
                   parent = queue.remove();
                   if (!visited.add(parent)) continue;
                   active[0]++;
                 }
                 try {
                   List<WebDav.Entry> entries = WebDav.list(parent, auth);
+                  if (isScanCancelled(cancelled)) return;
                   List<WebDav.Entry> files = new ArrayList<>();
                   synchronized (lock) {
                     for (WebDav.Entry e : entries) {
@@ -446,14 +473,20 @@ final class Library extends SQLiteOpenHelper {
   static final long[] WEBDAV_RETRY_DELAYS_MS = {1200L, 3000L};
 
   /**
-   * WebDAV 원격 책 표지·쪽수 색인을 8개 스레드 + 무디스크 QuickChannel + DB 배치 커밋으로 고속 처리한다. 실패한 책은
-   * 같은 갱신 안에서 직링크 캐시를 비우고 잠시 쉬었다가 동시 연결을 줄여 다시 확인하며, 마지막까지 실패한 책만 오류로 남긴다.
+   * WebDAV 원격 책 표지·쪽수 색인을 무디스크 QuickChannel + DB 배치 커밋으로 고속 처리한다.
+   * PikPak은 429 제한 회피를 위해 초기 동시성을 4로 낮추고, 실패한 책은 직링크 캐시를 비우고 동시 연결을 줄여 재시도한다.
    */
-  private void indexPendingWebDav(long token, ArrayList<Long> pending, Notice notice, boolean pikpak) {
+  private void indexPendingWebDav(
+      long token,
+      ArrayList<Long> pending,
+      Notice notice,
+      boolean pikpak,
+      java.util.concurrent.atomic.AtomicBoolean cancelled) {
     final int[] done = {0};
     final int[] total = {pending.size()};
     List<Long> round = new ArrayList<>(pending);
     for (int attempt = 0; attempt <= WEBDAV_RETRY_DELAYS_MS.length && !round.isEmpty(); attempt++) {
+      if (isScanCancelled(cancelled)) return;
       if (attempt > 0) {
         try {
           Thread.sleep(WEBDAV_RETRY_DELAYS_MS[attempt - 1]);
@@ -462,14 +495,20 @@ final class Library extends SQLiteOpenHelper {
           return;
         }
       }
+      if (isScanCancelled(cancelled)) return;
       boolean last = attempt == WEBDAV_RETRY_DELAYS_MS.length;
-      int maxWorkers = attempt == 0 ? 8 : (last ? 1 : 2);
-      round = indexWebDavRound(token, round, pending, notice, done, total, maxWorkers, last);
+      int maxWorkers = attempt == 0 ? (pikpak ? 4 : 8) : (last ? 1 : 2);
+      round =
+          indexWebDavRound(token, round, pending, notice, done, total, maxWorkers, last, cancelled);
     }
   }
 
   /** 로컬 저장소(SAF) 책 표지·쪽수 색인을 멀티코어 병렬 + DB 배치 커밋으로 고속 처리한다. */
-  private void indexPendingLocal(long token, ArrayList<Long> pending, Notice notice) {
+  private void indexPendingLocal(
+      long token,
+      ArrayList<Long> pending,
+      Notice notice,
+      java.util.concurrent.atomic.AtomicBoolean cancelled) {
     final int maxWorkers = Math.min(4, Math.max(2, Runtime.getRuntime().availableProcessors() / 2));
     final int workers = Math.min(maxWorkers, Math.max(1, pending.size()));
     final ArrayDeque<Long> queue = new ArrayDeque<>(pending);
@@ -501,16 +540,17 @@ final class Library extends SQLiteOpenHelper {
         pool.execute(
             () -> {
               while (true) {
+                if (isScanCancelled(cancelled)) return;
                 long id;
                 synchronized (queueLock) {
-                  while (queue.isEmpty() && active[0] > 0) {
+                  while (queue.isEmpty() && active[0] > 0 && !isScanCancelled(cancelled)) {
                     try {
-                      queueLock.wait();
+                      queueLock.wait(250L);
                     } catch (InterruptedException e) {
                       return;
                     }
                   }
-                  if (queue.isEmpty()) return;
+                  if (isScanCancelled(cancelled) || queue.isEmpty()) return;
                   id = queue.remove();
                   active[0]++;
                 }
@@ -609,7 +649,8 @@ final class Library extends SQLiteOpenHelper {
       int[] done,
       int[] total,
       int maxWorkers,
-      boolean lastRound) {
+      boolean lastRound,
+      java.util.concurrent.atomic.AtomicBoolean cancelled) {
     final int workers = Math.min(maxWorkers, Math.max(1, ids.size()));
     final ArrayDeque<Long> queue = new ArrayDeque<>(ids);
     final List<Long> failed = Collections.synchronizedList(new ArrayList<>());
@@ -639,17 +680,19 @@ final class Library extends SQLiteOpenHelper {
         pool.execute(
             () -> {
               while (true) {
+                if (isScanCancelled(cancelled)) return;
                 DownloadService.waitIfDownloadActive();
+                if (isScanCancelled(cancelled)) return;
                 long id;
                 synchronized (queueLock) {
-                  while (queue.isEmpty() && active[0] > 0) {
+                  while (queue.isEmpty() && active[0] > 0 && !isScanCancelled(cancelled)) {
                     try {
-                      queueLock.wait();
+                      queueLock.wait(250L);
                     } catch (InterruptedException e) {
                       return;
                     }
                   }
-                  if (queue.isEmpty()) return;
+                  if (isScanCancelled(cancelled) || queue.isEmpty()) return;
                   id = queue.remove();
                   active[0]++;
                 }
@@ -747,7 +790,14 @@ final class Library extends SQLiteOpenHelper {
   }
 
   void scan(long source, Notice notice) throws Exception {
-    String url = strings("SELECT url FROM sources WHERE id=?", "" + source).get(0);
+    scan(source, notice, null);
+  }
+
+  void scan(long source, Notice notice, java.util.concurrent.atomic.AtomicBoolean cancelled)
+      throws Exception {
+    List<String> srcUrls = strings("SELECT url FROM sources WHERE id=?", "" + source);
+    if (srcUrls.isEmpty() || isScanCancelled(cancelled)) return;
+    String url = srcUrls.get(0);
     long token = System.currentTimeMillis();
     Set<String> preExistingGroups =
         new HashSet<>(strings("SELECT DISTINCT grp FROM books WHERE missing=0 AND bundle=0"));
@@ -759,19 +809,21 @@ final class Library extends SQLiteOpenHelper {
     Set<Long> coverIds = existingCoverIds();
     IndexBatch batch = new IndexBatch(source, token, pending, coverIds);
     boolean isWebDav = WebDav.isUrl(url);
+    boolean isPikPak = isWebDav && WebDav.isPikPak(url);
     if (isWebDav) {
-      scanWebDavTree(url, httpAuth(source), batch);
+      scanWebDavTree(url, httpAuth(source), batch, isPikPak, cancelled);
     } else if (url.startsWith("smb://")) {
       CIFSContext smb = session(source);
       ArrayDeque<String> dirs = new ArrayDeque<>();
       dirs.add(url);
       HashSet<String> visited = new HashSet<>();
-      while (!dirs.isEmpty()) {
+      while (!dirs.isEmpty() && !isScanCancelled(cancelled)) {
         String parent = dirs.remove();
         if (!visited.add(parent)) continue;
         try (SmbFile dir = new SmbFile(parent, smb)) {
           for (SmbFile f : dir.listFiles())
             try (SmbFile child = f) {
+              if (isScanCancelled(cancelled)) break;
               if (child.isDirectory()) {
                 if ((child.getAttributes() & 0x400) == 0) dirs.add(child.getCanonicalPath());
               } else
@@ -791,7 +843,7 @@ final class Library extends SQLiteOpenHelper {
       ArrayDeque<String> dirs = new ArrayDeque<>();
       dirs.add(tree ? DocumentsContract.getTreeDocumentId(uri) : "single");
       HashSet<String> visited = new HashSet<>();
-      while (!dirs.isEmpty()) {
+      while (!dirs.isEmpty() && !isScanCancelled(cancelled)) {
         String parent = dirs.remove();
         if (!visited.add(parent)) continue;
         Uri listing = tree ? DocumentsContract.buildChildDocumentsUriUsingTree(uri, parent) : uri;
@@ -801,7 +853,7 @@ final class Library extends SQLiteOpenHelper {
             throw new IOException("저장소에서 목록을 읽지 못했습니다.");
           if (c.getExtras().getBoolean(DocumentsContract.EXTRA_LOADING))
             throw new IOException("파일 공급자가 목록을 준비하고 있습니다. 다시 갱신하세요.");
-          while (c.moveToNext()) {
+          while (c.moveToNext() && !isScanCancelled(cancelled)) {
             if (DocumentsContract.Document.MIME_TYPE_DIR.equals(c.getString(2))) {
               dirs.add(c.getString(0));
               continue;
@@ -818,6 +870,7 @@ final class Library extends SQLiteOpenHelper {
         }
       }
     }
+    if (isScanCancelled(cancelled)) return;
     batch.flush();
     exec("UPDATE books SET missing=1 WHERE source=? AND seen<>?", source, token);
     assignCustomOrderToNewGroups(preExistingGroups);
@@ -826,14 +879,16 @@ final class Library extends SQLiteOpenHelper {
     SharedPreferences rules = ctx.getSharedPreferences("options", 0);
     String rulesKey = "rules-" + source;
     if (rules.getInt(rulesKey, 0) < RULES) recheckBundles(source, token, pending);
+    if (isScanCancelled(cancelled)) return;
     if (isWebDav && !pending.isEmpty()) {
-      indexPendingWebDav(token, pending, notice, WebDav.isPikPak(url));
+      indexPendingWebDav(token, pending, notice, isPikPak, cancelled);
     } else if (!url.startsWith("smb://") && pending.size() > 1) {
-      indexPendingLocal(token, pending, notice);
+      indexPendingLocal(token, pending, notice, cancelled);
     } else {
       int n = 0;
-      for (int k = 0; k < pending.size(); k++) {
+      for (int k = 0; k < pending.size() && !isScanCancelled(cancelled); k++) {
         if (isWebDav) DownloadService.waitIfDownloadActive();
+        if (isScanCancelled(cancelled)) break;
         long id = pending.get(k);
         Book b = get(id);
         try (Archive a = isWebDav ? openForScan(b) : open(b)) {
@@ -865,6 +920,7 @@ final class Library extends SQLiteOpenHelper {
         if (++n % 8 == 0) notice.changed();
       }
     }
+    if (isScanCancelled(cancelled)) return;
     reconcileMoved(source, pending);
     assignCustomOrderToNewGroups(preExistingGroups);
     applyDefaultCoversToNewGroups(preExistingGroups, new Random());

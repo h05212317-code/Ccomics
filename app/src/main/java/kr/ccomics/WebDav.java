@@ -38,7 +38,7 @@ final class WebDav {
             .build();
   }
 
-  private static void waitPikPakCooldownIfNeeded(String url) throws InterruptedIOException {
+  static void waitPikPakCooldownIfNeeded(String url) throws InterruptedIOException {
     if (!isPikPak(url)) return;
     long until = PIKPAK_COOLDOWN_UNTIL.get();
     long left = until - System.currentTimeMillis();
@@ -51,7 +51,7 @@ final class WebDav {
     }
   }
 
-  private static void notePikPakRateLimit(String url, long delayMs) {
+  static void notePikPakRateLimit(String url, long delayMs) {
     if (!isPikPak(url) || delayMs <= 0L) return;
     long until = System.currentTimeMillis() + Math.min(delayMs, 6000L);
     PIKPAK_COOLDOWN_UNTIL.accumulateAndGet(until, Math::max);
@@ -782,7 +782,9 @@ final class WebDav {
         }
         ensureWorker();
         long left = deadline - System.currentTimeMillis();
-        if (left <= 0) throw new IOException("PC 응답이 너무 느립니다. 잠시 뒤 다시 열어 주세요.");
+        if (left <= 0)
+          throw new IOException(
+              (isPikPak(url) ? "PikPak" : "PC") + " 응답이 너무 느립니다. 잠시 뒤 다시 열어 주세요.");
         try {
           wait(Math.min(left, 1000));
         } catch (InterruptedException e) {
@@ -859,18 +861,26 @@ final class WebDav {
                 .url(fetchUrl)
                 .header("Range", "bytes=" + (long) start * CHUNK + "-" + (chunkEnd(end) - 1));
         if (useAuth && !auth.isEmpty()) req.header("Authorization", auth);
+        try {
+          waitPikPakCooldownIfNeeded(url);
+        } catch (InterruptedIOException ie) {
+          if (closed) continue;
+        }
         Call current = CLIENT.newCall(req.build());
         synchronized (this) {
           call = current;
         }
         try (Response res = current.execute()) {
+          if (res.code() == 429) notePikPakRateLimit(url, retryDelayMs(res, failures));
           if ((res.code() == 401 || res.code() == 403 || res.code() == 404 || res.code() == 410)
               && directUrl != null
               && !directUrl.equals(url)) {
-            // CDN 임시 서명 링크가 만료됐으면 원래 WebDAV 주소로 1회 재발급받는다.
+            // CDN 임시 서명 링크가 만료됐으면 원래 WebDAV 주소로 재발급받는다(무한 루프 방지).
             directUrl = null;
             directNeedsAuth = true;
-            continue;
+            forgetDirect(url);
+            if (++failures < 4) continue;
+            throw fail(res.code(), url);
           }
           if (res.code() != 206) throw fail(res.code() == 200 ? 416 : res.code(), url);
           if (directUrl == null) {
@@ -1035,15 +1045,18 @@ final class WebDav {
 
     private byte[] fetchInitialTail(long knownSize, long[] sizeOut) throws IOException {
       long tailSpan = TAIL_SPAN;
-      // 0) 직링크 캐시가 살아 있고 크기가 일치하면 게이트웨이 302 왕복을 생략한다.
+      // 0) 직링크 캐시가 살아 있고 크기가 일치하면(중첩 권 등 knownSize<=0 포함) 게이트웨이 302 왕복을 생략한다.
       DirectTarget cached = cachedDirect(url);
-      if (cached != null && knownSize > 0 && cached.size == knownSize) {
-        long start = Math.max(0L, knownSize - tailSpan);
-        byte[] hit = tryFetchExactRange(cached.directUrl, cached.needsAuth, start, knownSize - 1, knownSize);
+      if (cached != null && cached.size > 0 && (knownSize <= 0 || cached.size == knownSize)) {
+        long targetSize = cached.size;
+        long start = Math.max(0L, targetSize - tailSpan);
+        byte[] hit =
+            tryFetchExactRange(
+                cached.directUrl, cached.needsAuth, start, targetSize - 1, targetSize);
         if (hit != null) {
           this.directUrl = cached.directUrl;
           this.directNeedsAuth = cached.needsAuth;
-          sizeOut[0] = knownSize;
+          sizeOut[0] = targetSize;
           return hit;
         }
         forgetDirect(url);

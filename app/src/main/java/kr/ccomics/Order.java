@@ -1438,7 +1438,10 @@ final class Order {
         && !ext.equals("png")
         && !ext.equals("webp")
         && !ext.equals("gif")
-        && !ext.equals("bmp")) {
+        && !ext.equals("bmp")
+        && !ext.equals("heif")
+        && !ext.equals("heic")
+        && !ext.equals("avif")) {
       return false;
     }
     int start = 0;

@@ -285,6 +285,7 @@ public final class DownloadService extends Service {
     volatile boolean stopAll;
     volatile boolean batchMode;
     volatile long openBookId;
+    volatile String openBookOuterUrl = "";
     volatile int totalPlanned;
     volatile int completedCount;
     volatile String notifTitle = "원격 책 받는 중";
@@ -380,6 +381,8 @@ public final class DownloadService extends Service {
   private static volatile boolean pendingRefresh;
 
   private static final Set<Long> scanningIds = new HashSet<>();
+  private static final java.util.concurrent.atomic.AtomicBoolean scanCancelled =
+      new java.util.concurrent.atomic.AtomicBoolean();
   private static volatile ScanListener scanListener;
   private static volatile boolean scanRunning;
   private static volatile String scanBanner = "";
@@ -440,6 +443,7 @@ public final class DownloadService extends Service {
       for (long id : ids) if (scanningIds.add(id)) batch.add(id);
       if (batch.isEmpty()) return Collections.emptyList();
       if (!scanRunning) {
+        scanCancelled.set(false);
         scanRunning = true;
         scanDone = 0;
         scanTotal = 0;
@@ -455,6 +459,7 @@ public final class DownloadService extends Service {
   private static void runScanBatch(Context appCtx, Library db, List<Long> batch) {
     ArrayList<String> problems = new ArrayList<>();
     for (long id : batch) {
+      if (scanCancelled.get()) break;
       Library.Source src = db.source(id);
       try {
         db.scan(
@@ -467,7 +472,7 @@ public final class DownloadService extends Service {
               }
 
               public void progress(int done, int total) {
-                if (total <= 1) return;
+                if (total <= 1 || scanCancelled.get()) return;
                 scanDone = done;
                 scanTotal = total;
                 String banner = "표지 확인 " + done + " / " + total;
@@ -482,8 +487,10 @@ public final class DownloadService extends Service {
                   if (svc != null) svc.refreshActiveNotification();
                 }
               }
-            });
+            },
+            scanCancelled);
       } catch (Exception e) {
+        if (scanCancelled.get()) break;
         String reason = Library.reason(e);
         if (src != null && WebDav.isUrl(src.url))
           problems.add("[" + WebDav.displayName(src.url) + "] " + reason);
@@ -605,7 +612,12 @@ public final class DownloadService extends Service {
         activeSlot.singleCancelled = true;
         activeSlot.record.state = STATE_CANCELLED;
         activeSlot.record.speedText = "";
-        if (cur.openBookId > 0 && activeSlot.target.bookId == cur.openBookId) cur.openBookId = 0L;
+        if (cur.openBookId > 0
+            && (activeSlot.target.bookId == cur.openBookId
+                || outer.equals(cur.openBookOuterUrl))) {
+          cur.openBookId = 0L;
+          cur.openBookOuterUrl = "";
+        }
         cur.totalPlanned = Math.max(cur.completedCount, cur.totalPlanned - 1);
         toCancel = activeSlot.cancel;
       } else {
@@ -641,6 +653,36 @@ public final class DownloadService extends Service {
     Listener l = listener;
     if (l != null && cur != null && cur.running) l.onDownloadProgress(cur.id, cur.bannerText);
     return true;
+  }
+
+  /** 지정한 원격 보관 파일명들과 일치하는 진행 중·대기열 다운로드만 선별 취소한다. */
+  static int cancelByFileNames(Context ctx, Collection<String> fileNames) {
+    if (fileNames == null || fileNames.isEmpty()) return 0;
+    Set<String> targets = new HashSet<>(fileNames.size() * 2);
+    for (String f : fileNames) {
+      if (f != null && !f.isEmpty()) targets.add(RemoteBooks.baseName(f));
+    }
+    if (targets.isEmpty()) return 0;
+    List<String> matchedUrls = new ArrayList<>();
+    synchronized (LOCK) {
+      Session cur = active;
+      if (cur == null || !cur.running || cur.stopAll) return 0;
+      for (ActiveSlot slot : cur.activeSlots) {
+        if (targets.contains(RemoteBooks.fileName(slot.target.url))) {
+          matchedUrls.add(slot.target.url);
+        }
+      }
+      for (Target t : cur.queue) {
+        if (targets.contains(RemoteBooks.fileName(t.url))) {
+          matchedUrls.add(t.url);
+        }
+      }
+    }
+    int cancelled = 0;
+    for (String u : matchedUrls) {
+      if (cancelItem(ctx, u)) cancelled++;
+    }
+    return cancelled;
   }
 
   /** 실패한 항목 1건을 대기열에 다시 넣어 이어받기 재시도한다(진행 중 세션이면 합류, 끝난 세션이면 새로 시작). */
@@ -741,6 +783,7 @@ public final class DownloadService extends Service {
       if (cur != null && cur.running && !cur.stopAll) {
         String outer = target.outerUrl();
         cur.openBookId = target.bookId;
+        cur.openBookOuterUrl = outer;
         lastValidSessionId = cur.id;
         if (cur.findActiveOuterLocked(outer) != null) {
           // 이미 지금 받고 있는 책이면 그대로 끝까지 받고 열기만 연결한다.
@@ -863,6 +906,7 @@ public final class DownloadService extends Service {
   private static Session createSessionLocked(List<Target> targets, boolean batch, long openBookId) {
     int sid = NEXT_ID.getAndIncrement();
     Session session = new Session(sid, batch, openBookId);
+    if (openBookId > 0 && !targets.isEmpty()) session.openBookOuterUrl = targets.get(0).outerUrl();
     for (Target t : targets) session.ensureRecordLocked(t, false);
     session.queue.addAll(targets);
     session.totalPlanned = targets.size();
@@ -925,6 +969,7 @@ public final class DownloadService extends Service {
       pendingOpenBookId = 0L;
       if (active != null && active.running && !active.stopAll) {
         active.openBookId = 0L;
+        active.openBookOuterUrl = "";
         active.batchMode = true;
       }
     }
@@ -1010,7 +1055,12 @@ public final class DownloadService extends Service {
           firstTitle = s.target.title;
           origin = WebDav.isPikPak(s.target.url) ? "PikPak" : "PC";
         }
-        if (session.openBookId > 0 && s.target.bookId == session.openBookId) openingActive = true;
+        if (session.openBookId > 0
+            && (s.target.bookId == session.openBookId
+                || (!session.openBookOuterUrl.isEmpty()
+                    && s.target.outerUrl().equals(session.openBookOuterUrl)))) {
+          openingActive = true;
+        }
       }
     }
     if (activeCount <= 0) return;
@@ -1071,6 +1121,7 @@ public final class DownloadService extends Service {
     Target t = slot.target;
     boolean saved = false;
     boolean openNow = false;
+    long savedOpenBookId = t.bookId;
     Exception itemFailure = null;
     try {
       long waitUntil = slot.record.retryNotBeforeAt;
@@ -1140,8 +1191,17 @@ public final class DownloadService extends Service {
         slot.record.speedText = "";
         slot.record.state = STATE_DONE;
         session.completedCount++;
-        openNow = session.openBookId > 0 && t.bookId == session.openBookId;
-        if (openNow) session.openBookId = 0L;
+        boolean matchesOpen =
+            session.openBookId > 0
+                && (t.bookId == session.openBookId
+                    || (!session.openBookOuterUrl.isEmpty()
+                        && t.outerUrl().equals(session.openBookOuterUrl)));
+        if (matchesOpen) {
+          openNow = true;
+          savedOpenBookId = session.openBookId;
+          session.openBookId = 0L;
+          session.openBookOuterUrl = "";
+        }
         notifySaved = true;
       } else if (itemFailure != null && sessionAlive && !slot.singleCancelled) {
         if (slot.record.autoRetries < 1 && isTransientDownloadError(itemFailure)) {
@@ -1159,7 +1219,13 @@ public final class DownloadService extends Service {
           slot.record.state = STATE_FAILED;
           slot.record.speedText = "";
           slot.record.errorText = Library.reason(itemFailure);
-          if (session.openBookId > 0 && t.bookId == session.openBookId) session.openBookId = 0L;
+          if (session.openBookId > 0
+              && (t.bookId == session.openBookId
+                  || (!session.openBookOuterUrl.isEmpty()
+                      && t.outerUrl().equals(session.openBookOuterUrl)))) {
+            session.openBookId = 0L;
+            session.openBookOuterUrl = "";
+          }
           if (session.firstItemError == null) session.firstItemError = itemFailure;
           String label = t.title.isEmpty() ? "항목" : t.title;
           session.failedItems.add(label + ": " + Library.reason(itemFailure));
@@ -1183,7 +1249,7 @@ public final class DownloadService extends Service {
     }
 
     if (notifySaved) {
-      notifyBookSaved(session, t, openNow);
+      notifyBookSaved(session, savedOpenBookId, openNow);
     }
     if (!finishNow) return;
 
@@ -1222,13 +1288,13 @@ public final class DownloadService extends Service {
     }
   }
 
-  private static void notifyBookSaved(Session session, Target t, boolean openNow) {
+  private static void notifyBookSaved(Session session, long bookId, boolean openNow) {
     pendingRefresh = true;
     Listener l = listener;
     if (l != null && isCurrentSession(session.id)) {
-      l.onDownloadBookSaved(session.id, t.bookId, openNow);
+      l.onDownloadBookSaved(session.id, bookId, openNow);
     } else if (openNow) {
-      pendingOpenBookId = t.bookId;
+      pendingOpenBookId = bookId;
     }
   }
 
@@ -1443,7 +1509,18 @@ public final class DownloadService extends Service {
 
   @Override
   public void onTimeout(int startId, int fgsType) {
+    // Android 15(API 35) dataSync 6시간 한도 도달 시 스캔·다운로드 모두 중단하고 즉시 서비스를 종료한다.
+    scanCancelled.set(true);
+    synchronized (LOCK) {
+      scanningIds.clear();
+      scanRunning = false;
+      scanBanner = "";
+      scanDone = 0;
+      scanTotal = 0;
+      LOCK.notifyAll();
+    }
     cancelActive(this);
+    stopForegroundClean();
   }
 
   @Override

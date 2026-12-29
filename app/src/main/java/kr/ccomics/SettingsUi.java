@@ -174,12 +174,22 @@ final class SettingsUi {
     card.addView(line, lp);
   }
 
-  private void addActionRow(
-      LinearLayout card, String title, String subtitle, String badge, Runnable onClick) {
-    addActionRow(card, title, subtitle, badge, host.ink, host.accent, onClick);
+  private static final class RowViews {
+    final TextView subtitle;
+    final TextView badge;
+
+    RowViews(TextView subtitle, TextView badge) {
+      this.subtitle = subtitle;
+      this.badge = badge;
+    }
   }
 
-  private void addActionRow(
+  private RowViews addActionRow(
+      LinearLayout card, String title, String subtitle, String badge, Runnable onClick) {
+    return addActionRow(card, title, subtitle, badge, host.ink, host.accent, onClick);
+  }
+
+  private RowViews addActionRow(
       LinearLayout card,
       String title,
       String subtitle,
@@ -197,8 +207,9 @@ final class SettingsUi {
     LinearLayout textCol = host.col();
     TextView titleView = host.label(title, 15, titleColor, true);
     textCol.addView(titleView);
+    TextView subView = null;
     if (subtitle != null && !subtitle.isEmpty()) {
-      TextView subView = host.label(subtitle, 12, host.muted, false);
+      subView = host.label(subtitle, 12, host.muted, false);
       subView.setPadding(0, host.dp(3), 0, 0);
       subView.setMaxLines(2);
       subView.setEllipsize(TextUtils.TruncateAt.END);
@@ -206,8 +217,9 @@ final class SettingsUi {
     }
     host.weight(row, textCol);
 
+    TextView b = null;
     if (badge != null && !badge.isEmpty()) {
-      TextView b = host.label(badge, 12, badgeColor, true);
+      b = host.label(badge, 12, badgeColor, true);
       b.setPadding(host.dp(9), host.dp(4), host.dp(9), host.dp(4));
       b.setBackground(pillShape(trackBg(), 12));
       LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-2, -2);
@@ -221,6 +233,7 @@ final class SettingsUi {
     row.addView(chev, clp);
 
     card.addView(row, -1, -2);
+    return new RowViews(subView, b);
   }
 
   private void addSwitchRow(
@@ -450,93 +463,155 @@ final class SettingsUi {
                 host.settingsDirty = true;
               });
 
-          // ── 2. 저장공간 ──
+          // ── 2. 저장공간 (파일시스템 stat 집계를 백그라운드에서 비동기 조회해 진입 멈춤을 없앤다) ──
           LinearLayout storageCard = section(content, "저장공간");
 
-          long[] remoteUsage = RemoteBooks.usage(host);
-          String storageBadge =
-              remoteUsage[1] > 0 ? RemoteBooks.formatSize(remoteUsage[1]) : "비어 있음";
-          String storageSub =
-              remoteUsage[0] > 0 ? "보관 중인 파일 " + remoteUsage[0] + "개" : "받아 둔 원격 책 관리";
-          addActionRow(storageCard, "원격 보관함", storageSub, storageBadge, host::remoteStorage);
+          final long[] latestTempBytes = {-1L};
+          final long[] latestCoverBytes = {-1L};
+          RowViews storageRow =
+              addActionRow(storageCard, "원격 보관함", "받아 둔 원격 책 관리", "…", host::remoteStorage);
 
-          long tempBytes = tempCacheBytes();
-          String tempBadge = tempBytes > 0 ? RemoteBooks.formatSize(tempBytes) : "비어 있음";
-          addActionRow(
-              storageCard,
-              "임시 파일 정리",
-              "스트리밍·압축 캐시 삭제",
-              tempBadge,
-              () -> {
-                long curBytes = tempCacheBytes();
-                String msg =
-                    curBytes > 0
-                        ? "임시 파일 ("
-                            + RemoteBooks.formatSize(curBytes)
-                            + ")을 삭제하시겠습니까?\n원격 보관함에 받아 둔 책과 읽던 기록은 유지됩니다."
-                        : "임시 파일을 삭제하시겠습니까?\n원격 보관함에 받아 둔 책과 읽던 기록은 유지됩니다.";
-                host.dialog()
-                    .setTitle("임시 파일 정리")
-                    .setMessage(msg)
-                    .setPositiveButton(
-                        "확인",
-                        (d, w) ->
-                            host.worker.execute(
+          RowViews tempRow =
+              addActionRow(
+                  storageCard,
+                  "임시 파일 정리",
+                  "스트리밍·압축 캐시 삭제",
+                  "…",
+                  () -> {
+                    Runnable showTempDialog =
+                        () -> {
+                          long curBytes = Math.max(0L, latestTempBytes[0]);
+                          String msg =
+                              curBytes > 0
+                                  ? "임시 파일 ("
+                                      + RemoteBooks.formatSize(curBytes)
+                                      + ")을 삭제하시겠습니까?\n원격 보관함에 받아 둔 책과 읽던 기록은 유지됩니다."
+                                  : "임시 파일을 삭제하시겠습니까?\n원격 보관함에 받아 둔 책과 읽던 기록은 유지됩니다.";
+                          host.dialog()
+                              .setTitle("임시 파일 정리")
+                              .setMessage(msg)
+                              .setPositiveButton(
+                                  "확인",
+                                  (d, w) ->
+                                      host.worker.execute(
+                                          () -> {
+                                            Archive.clearSpools(host);
+                                            WebDav.Cache.clear(host);
+                                            host.coverCache.evictAll();
+                                            host.runOnUiThread(
+                                                () -> {
+                                                  if (host.isDestroyed()) return;
+                                                  host.toast("임시 파일을 정리했습니다.");
+                                                  host.refreshSettingsView();
+                                                });
+                                          }))
+                              .setNegativeButton("취소", null)
+                              .show();
+                        };
+                    if (latestTempBytes[0] >= 0L) {
+                      showTempDialog.run();
+                    } else {
+                      host.worker.execute(
+                          () -> {
+                            long b = tempCacheBytes();
+                            host.runOnUiThread(
                                 () -> {
-                                  Archive.clearSpools(host);
-                                  WebDav.Cache.clear(host);
-                                  host.coverCache.evictAll();
-                                  host.runOnUiThread(
-                                      () -> {
-                                        if (host.isDestroyed()) return;
-                                        host.toast("임시 파일을 정리했습니다.");
-                                        host.refreshSettingsView();
-                                      });
-                                }))
-                    .setNegativeButton("취소", null)
-                    .show();
-              });
+                                  if (host.isDestroyed()) return;
+                                  latestTempBytes[0] = b;
+                                  showTempDialog.run();
+                                });
+                          });
+                    }
+                  });
 
-          long coverBytes = coverCacheBytes();
-          String coverBadge = coverBytes > 0 ? RemoteBooks.formatSize(coverBytes) : "비어 있음";
-          addActionRow(
-              storageCard,
-              "표지 캐시 삭제",
-              "서재 썸네일 초기화",
-              coverBadge,
-              () -> {
-                long curBytes = coverCacheBytes();
-                String msg =
-                    curBytes > 0
-                        ? "표지 캐시 ("
-                            + RemoteBooks.formatSize(curBytes)
-                            + ")을 삭제하시겠습니까?\n다시 표시하려면 연결 폴더를 새로고침해야 하며, 원격 책은 표지를 다시 내려받습니다."
-                        : "표지 캐시를 삭제하시겠습니까?\n다시 표시하려면 연결 폴더를 새로고침해야 합니다.";
-                host.dialog()
-                    .setTitle("표지 캐시 삭제")
-                    .setMessage(msg)
-                    .setPositiveButton(
-                        "확인",
-                        (d, w) ->
-                            host.worker.execute(
+          RowViews coverRow =
+              addActionRow(
+                  storageCard,
+                  "표지 캐시 삭제",
+                  "서재 썸네일 초기화",
+                  "…",
+                  () -> {
+                    Runnable showCoverDialog =
+                        () -> {
+                          long curBytes = Math.max(0L, latestCoverBytes[0]);
+                          String msg =
+                              curBytes > 0
+                                  ? "표지 캐시 ("
+                                      + RemoteBooks.formatSize(curBytes)
+                                      + ")을 삭제하시겠습니까?\n다시 표시하려면 연결 폴더를 새로고침해야 하며, 원격 책은 표지를 다시 내려받습니다."
+                                  : "표지 캐시를 삭제하시겠습니까?\n다시 표시하려면 연결 폴더를 새로고침해야 합니다.";
+                          host.dialog()
+                              .setTitle("표지 캐시 삭제")
+                              .setMessage(msg)
+                              .setPositiveButton(
+                                  "확인",
+                                  (d, w) ->
+                                      host.worker.execute(
+                                          () -> {
+                                            java.io.File[] covers =
+                                                host.db != null ? host.db.covers.listFiles() : null;
+                                            if (covers != null) {
+                                              for (java.io.File f : covers)
+                                                if (f.isFile()) f.delete();
+                                            }
+                                            host.coverCache.evictAll();
+                                            if (host.db != null) host.db.coverVersions.clear();
+                                            host.runOnUiThread(
+                                                () -> {
+                                                  if (host.isDestroyed()) return;
+                                                  host.settingsDirty = true;
+                                                  host.toast("표지 캐시를 삭제했습니다.");
+                                                  host.refreshSettingsView();
+                                                });
+                                          }))
+                              .setNegativeButton("취소", null)
+                              .show();
+                        };
+                    if (latestCoverBytes[0] >= 0L) {
+                      showCoverDialog.run();
+                    } else {
+                      host.worker.execute(
+                          () -> {
+                            long b = coverCacheBytes();
+                            host.runOnUiThread(
                                 () -> {
-                                  java.io.File[] covers =
-                                      host.db != null ? host.db.covers.listFiles() : null;
-                                  if (covers != null) {
-                                    for (java.io.File f : covers) if (f.isFile()) f.delete();
-                                  }
-                                  host.coverCache.evictAll();
-                                  if (host.db != null) host.db.coverVersions.clear();
-                                  host.runOnUiThread(
-                                      () -> {
-                                        if (host.isDestroyed()) return;
-                                        host.settingsDirty = true;
-                                        host.toast("표지 캐시를 삭제했습니다.");
-                                        host.refreshSettingsView();
-                                      });
-                                }))
-                    .setNegativeButton("취소", null)
-                    .show();
+                                  if (host.isDestroyed()) return;
+                                  latestCoverBytes[0] = b;
+                                  showCoverDialog.run();
+                                });
+                          });
+                    }
+                  });
+
+          host.worker.execute(
+              () -> {
+                long[] remoteUsage = RemoteBooks.usage(host);
+                long tempBytes = tempCacheBytes();
+                long coverBytes = coverCacheBytes();
+                host.runOnUiThread(
+                    () -> {
+                      if (host.isDestroyed()) return;
+                      latestTempBytes[0] = tempBytes;
+                      latestCoverBytes[0] = coverBytes;
+                      if (storageRow.badge != null) {
+                        storageRow.badge.setText(
+                            remoteUsage[1] > 0 ? RemoteBooks.formatSize(remoteUsage[1]) : "비어 있음");
+                      }
+                      if (storageRow.subtitle != null) {
+                        storageRow.subtitle.setText(
+                            remoteUsage[0] > 0
+                                ? "보관 중인 파일 " + remoteUsage[0] + "개"
+                                : "받아 둔 원격 책 관리");
+                      }
+                      if (tempRow.badge != null) {
+                        tempRow.badge.setText(
+                            tempBytes > 0 ? RemoteBooks.formatSize(tempBytes) : "비어 있음");
+                      }
+                      if (coverRow.badge != null) {
+                        coverRow.badge.setText(
+                            coverBytes > 0 ? RemoteBooks.formatSize(coverBytes) : "비어 있음");
+                      }
+                    });
               });
 
           // ── 3. 폴더 및 서재 ──
@@ -705,12 +780,25 @@ final class SettingsUi {
             int w = Main.THUMB_MIN_DP + progress;
             latest[0] = w;
             value.setText(w + "dp");
-            if (fromUser) host.applyThumbWidth(w, false);
+            if (fromUser) {
+              if (host.pendingThumbResize != null)
+                host.handler.removeCallbacks(host.pendingThumbResize);
+              host.pendingThumbResize =
+                  () -> {
+                    host.pendingThumbResize = null;
+                    if (!host.isDestroyed()) host.applyThumbWidth(latest[0], false);
+                  };
+              host.handler.postDelayed(host.pendingThumbResize, 50L);
+            }
           }
 
           public void onStartTrackingTouch(SeekBar s) {}
 
           public void onStopTrackingTouch(SeekBar s) {
+            if (host.pendingThumbResize != null) {
+              host.handler.removeCallbacks(host.pendingThumbResize);
+              host.pendingThumbResize = null;
+            }
             host.applyThumbWidth(latest[0], true);
           }
         });
@@ -1168,11 +1256,12 @@ final class SettingsUi {
     LinkedHashSet<String> seriesCacheFiles = new LinkedHashSet<>();
     long seriesCachedBytes = 0;
     int seriesCompleteCount = 0, seriesPartialCount = 0, uncachedSeriesVolumes = 0;
+    RemoteBooks.DirSnapshot snap = RemoteBooks.snapshotDir(host);
     for (Library.Book item : group) {
       if (!WebDav.isUrl(item.url)) continue;
       remoteGroupBooks.add(item);
-      boolean complete = RemoteBooks.has(host, item.url);
-      boolean hasAny = RemoteBooks.hasAny(host, item.url);
+      boolean complete = snap.has(item.url);
+      boolean hasAny = snap.hasAny(item.url);
       if (complete) seriesCompleteCount++;
       else {
         uncachedSeriesVolumes++;
@@ -1181,14 +1270,14 @@ final class SettingsUi {
       }
       if (hasAny) {
         String fn = RemoteBooks.fileName(item.url);
-        if (seriesCacheFiles.add(fn)) seriesCachedBytes += RemoteBooks.itemBytes(host, item.url);
+        if (seriesCacheFiles.add(fn)) seriesCachedBytes += snap.itemBytes(item.url);
       }
     }
 
-    int singlePct = WebDav.isUrl(b.url) ? RemoteBooks.partialPercent(host, b.url) : -1;
+    int singlePct = WebDav.isUrl(b.url) ? snap.partialPercent(b.url) : -1;
     boolean singleComplete = singlePct == 100;
     boolean singlePartial = singlePct >= 0 && singlePct < 100;
-    long singleCacheBytes = WebDav.isUrl(b.url) ? RemoteBooks.itemBytes(host, b.url) : 0;
+    long singleCacheBytes = WebDav.isUrl(b.url) ? snap.itemBytes(b.url) : 0;
     boolean singleQueued = WebDav.isUrl(b.url) && DownloadService.isQueuedOrDownloading(b.url);
 
     final long fSeriesCachedBytes = seriesCachedBytes;
@@ -1402,14 +1491,30 @@ final class SettingsUi {
                 host.settingsDirty = true;
               });
 
+          boolean favChecked = b.fav;
+          boolean doneChecked = b.done;
+          if (!inSeriesDetail) {
+            favChecked = false;
+            doneChecked = !group.isEmpty();
+            for (Library.Book item : group) {
+              if (item.fav) favChecked = true;
+              if (!item.done) doneChecked = false;
+            }
+          }
+
           addSwitchRow(
               stateCard,
               "즐겨찾기",
-              inSeriesDetail ? "이 권을 즐겨찾기에 표시합니다" : "이 작품을 즐겨찾기에 표시합니다",
-              b.fav,
+              inSeriesDetail ? "이 권을 즐겨찾기에 표시합니다" : "이 작품의 모든 권을 즐겨찾기에 표시합니다",
+              favChecked,
               on -> {
-                b.fav = on;
-                host.db.exec("UPDATE books SET fav=? WHERE id=?", on ? 1 : 0, b.id);
+                if (inSeriesDetail) {
+                  b.fav = on;
+                  host.db.exec("UPDATE books SET fav=? WHERE id=?", on ? 1 : 0, b.id);
+                } else {
+                  for (Library.Book item : group) item.fav = on;
+                  host.db.exec("UPDATE books SET fav=? WHERE grp=?", on ? 1 : 0, b.grp);
+                }
                 host.rebuildEntry(b.grp);
                 host.settingsDirty = true;
               });
@@ -1417,22 +1522,41 @@ final class SettingsUi {
           addSwitchRow(
               stateCard,
               "완독으로 표시",
-              "끄면 읽던 페이지를 처음으로 초기화합니다",
-              b.done,
+              inSeriesDetail
+                  ? "끄면 읽던 페이지를 처음으로 초기화합니다"
+                  : "이 작품의 모든 권에 적용 · 끄면 읽던 위치를 초기화합니다",
+              doneChecked,
               on -> {
-                boolean wasDone = b.done;
-                b.done = on;
-                if (wasDone && !on) {
-                  b.opened = 0;
-                  b.page = 0;
+                if (inSeriesDetail) {
+                  boolean wasDone = b.done;
+                  b.done = on;
+                  if (wasDone && !on) {
+                    b.opened = 0;
+                    b.page = 0;
+                  }
+                  host.db.exec(
+                      "UPDATE books SET done=?,opened=CASE WHEN ? THEN 0 ELSE opened END,page=CASE"
+                          + " WHEN ? THEN 0 ELSE page END WHERE id=?",
+                      on ? 1 : 0,
+                      wasDone && !on ? 1 : 0,
+                      wasDone && !on ? 1 : 0,
+                      b.id);
+                } else {
+                  for (Library.Book item : group) {
+                    item.done = on;
+                    if (!on) {
+                      item.opened = 0;
+                      item.page = 0;
+                    }
+                  }
+                  host.db.exec(
+                      "UPDATE books SET done=?,opened=CASE WHEN ? THEN 0 ELSE opened END,page=CASE"
+                          + " WHEN ? THEN 0 ELSE page END WHERE grp=?",
+                      on ? 1 : 0,
+                      !on ? 1 : 0,
+                      !on ? 1 : 0,
+                      b.grp);
                 }
-                host.db.exec(
-                    "UPDATE books SET done=?,opened=CASE WHEN ? THEN 0 ELSE opened END,page=CASE"
-                        + " WHEN ? THEN 0 ELSE page END WHERE id=?",
-                    on ? 1 : 0,
-                    wasDone && !on ? 1 : 0,
-                    wasDone && !on ? 1 : 0,
-                    b.id);
                 host.rebuildEntry(b.grp);
                 host.settingsDirty = true;
               });
@@ -1510,11 +1634,12 @@ final class SettingsUi {
     }
     final int fAnchorIdx = anchorIdx;
 
+    final RemoteBooks.DirSnapshot snap = RemoteBooks.snapshotDir(host);
     // 초기 선택: 권 상세에서 들어왔고 해당 권이 미보관이면 그 권 1권만 기본 체크
     final Set<Long> selectedIds = new LinkedHashSet<>();
     if (fromDetail
         && fAnchorIdx >= 0
-        && !RemoteBooks.has(host, anchor.url)
+        && !snap.has(anchor.url)
         && !DownloadService.isQueuedOrDownloading(anchor.url)) {
       selectedIds.add(anchor.id);
     }
@@ -1658,7 +1783,7 @@ final class SettingsUi {
         v -> {
           selectedIds.clear();
           for (Library.Book item : remoteVolumes) {
-            if (!RemoteBooks.has(host, item.url)
+            if (!snap.has(item.url)
                 && !DownloadService.isQueuedOrDownloading(item.url)) {
               selectedIds.add(item.id);
             }
@@ -1674,7 +1799,7 @@ final class SettingsUi {
             selectedIds.clear();
             for (int i = fAnchorIdx; i < remoteVolumes.size(); i++) {
               Library.Book item = remoteVolumes.get(i);
-              if (!RemoteBooks.has(host, item.url)
+              if (!snap.has(item.url)
                   && !DownloadService.isQueuedOrDownloading(item.url)) {
                 selectedIds.add(item.id);
               }
@@ -1690,7 +1815,7 @@ final class SettingsUi {
             int added = 0;
             for (int i = fAnchorIdx; i < remoteVolumes.size() && added < 5; i++) {
               Library.Book item = remoteVolumes.get(i);
-              if (!RemoteBooks.has(host, item.url)
+              if (!snap.has(item.url)
                   && !DownloadService.isQueuedOrDownloading(item.url)) {
                 selectedIds.add(item.id);
                 added++;
@@ -1714,7 +1839,7 @@ final class SettingsUi {
     for (int i = 0; i < remoteVolumes.size(); i++) {
       Library.Book item = remoteVolumes.get(i);
       addDividerIfNeeded(listCard);
-      int pct = RemoteBooks.partialPercent(host, item.url);
+      int pct = snap.partialPercent(item.url);
       boolean cached = pct == 100;
       boolean queued = !cached && DownloadService.isQueuedOrDownloading(item.url);
       boolean selectable = !cached && !queued;

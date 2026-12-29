@@ -1430,4 +1430,57 @@ public class ReaderFrameTest {
       r2.io.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS);
     }
   }
+
+  @Test
+  public void fitHeightAllowsSwipeTurnAtHorizontalEdgeAndAvoidsHardwareLayer() {
+    assertEquals(android.view.View.LAYER_TYPE_NONE, reader.getLayerType());
+    reader.mode = 1;
+    reader.fit = 2; // 높이 맞춤
+    reader.rtl = true;
+    reader.effect = 2;
+    reader.tapEffect = 2;
+    reader.layout(0, 0, 100, 100);
+    draw();
+    Bitmap wide = Bitmap.createBitmap(260, 100, Bitmap.Config.ARGB_8888);
+    wide.eraseColor(Color.RED);
+    reader.pageDecoded(0, wide);
+    decode(1);
+    assertEquals(0, reader.page);
+
+    // fitPanX가 이미 왼쪽 끝(+1)에 도달한 상태에서 오른쪽으로 더 끌면(RTL 다음 장) 스와이프 넘김이 동작해야 한다.
+    reader.fitPanX = 1f;
+    assertFalse("panFit must return false when already at horizontal edge", reader.panFit(20f, 0f));
+
+    long t = android.os.SystemClock.uptimeMillis();
+    touch(t, t, 0, 20, 50);
+    touch(t, t + 30, 2, 70, 50);
+    touch(t, t + 60, 1, 90, 50);
+    assertEquals("swipe should turn to page 1 at horizontal edge in fit-height mode", 1, reader.page);
+  }
+
+  @Test
+  public void verticalModeDisablesEdgeLongPressAndTouchZoneAppliesCompatInsets() {
+    reader.mode = 3; // 세로 스크롤
+    reader.longPressVolume = true;
+    reader.layout(0, 0, 1000, 1600);
+    long t = android.os.SystemClock.uptimeMillis();
+    touch(t, t, 0, 100f, 800f);
+    assertFalse("vertical scroll mode must not arm edge long press", reader.edgeLongPressArmed);
+    assertFalse(reader.handleLongPressAt(100f));
+
+    // TouchZoneOverlay가 WindowInsetsCompat(시스템바 + 컷아웃)으로 좌/우/하단 마진을 반영한다.
+    TouchZoneOverlay tz = new TouchZoneOverlay(host, 0.33f, 0.67f, true, false, null);
+    androidx.core.view.WindowInsetsCompat insets =
+        new androidx.core.view.WindowInsetsCompat.Builder()
+            .setInsets(
+                androidx.core.view.WindowInsetsCompat.Type.systemBars(),
+                androidx.core.graphics.Insets.of(24, 0, 32, 48))
+            .build();
+    androidx.core.view.ViewCompat.dispatchApplyWindowInsets(tz, insets);
+    android.widget.FrameLayout.LayoutParams lp =
+        (android.widget.FrameLayout.LayoutParams) tz.controls.getLayoutParams();
+    assertEquals(host.dp(16) + 24, lp.leftMargin);
+    assertEquals(host.dp(16) + 32, lp.rightMargin);
+    assertEquals(host.dp(18) + 48, lp.bottomMargin);
+  }
 }

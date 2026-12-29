@@ -210,4 +210,15 @@ public class ArchiveTest {
         assertEquals(n, start);
       }
   }
+
+  @Test
+  public void recognizesHeifHeicAndAvifImageExtensions() {
+    assertTrue(Order.image("001.heif"));
+    assertTrue(Order.image("002.HEIC"));
+    assertTrue(Order.image("vol1/003.avif"));
+    assertFalse(Order.image("__MACOSX/001.avif"));
+    assertFalse(Order.image(".hidden.heic"));
+    assertEquals("AVIF", Archive.formatLabel("image/avif", "003.avif"));
+    assertEquals("HEIF", Archive.formatLabel("image/heic", "002.heic"));
+  }
 }

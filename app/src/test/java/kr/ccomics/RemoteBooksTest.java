@@ -166,6 +166,7 @@ public class RemoteBooksTest {
     s.start();
     Context ctx = RuntimeEnvironment.getApplication();
     RemoteBooks.clear(ctx);
+    RemoteBooks.testAllowNonZipForTest = true;
     String url = s.url("/ccomics/flaky.zip").toString();
     try {
       // 1) 연결이 자주 끊겨도 끝까지 받는다.
@@ -199,6 +200,7 @@ public class RemoteBooksTest {
       assertArrayEquals(bytes, java.nio.file.Files.readAllBytes(again.toPath()));
       assertTrue("resumed bytes " + served.get(), served.get() < bytes.length);
     } finally {
+      RemoteBooks.testAllowNonZipForTest = false;
       s.shutdown();
     }
   }
@@ -578,6 +580,7 @@ public class RemoteBooksTest {
     s.start();
     Context ctx = RuntimeEnvironment.getApplication();
     RemoteBooks.clear(ctx);
+    RemoteBooks.testAllowNonZipForTest = true;
     String url = s.url("/pik.zip").toString();
     try {
       File out = RemoteBooks.download(ctx, url, WebDav.auth("u", "p"), quiet());
@@ -586,6 +589,7 @@ public class RemoteBooksTest {
       assertEquals("gateway should only be hit once", 1, gatewayHits.get());
       assertTrue("cdn should serve pieces", cdnHits.get() >= 3);
     } finally {
+      RemoteBooks.testAllowNonZipForTest = false;
       RemoteBooks.clear(ctx);
       s.shutdown();
     }
@@ -625,6 +629,7 @@ public class RemoteBooksTest {
     Context ctx = RuntimeEnvironment.getApplication();
     RemoteBooks.clear(ctx);
     RemoteBooks.testRetryDelayMs = 20L;
+    RemoteBooks.testAllowNonZipForTest = true;
     String url = s.url("/dav/pik-stream.zip").toString();
     try {
       File out = RemoteBooks.download(ctx, url, WebDav.auth("u", "p"), quiet());
@@ -633,6 +638,7 @@ public class RemoteBooksTest {
       assertTrue("should re-resolve gateway for fresh cdn", gatewayHits.get() >= 2);
       assertTrue("should finish via healthy cdn", goodCdnHits.get() >= 2);
     } finally {
+      RemoteBooks.testAllowNonZipForTest = false;
       RemoteBooks.testRetryDelayMs = -1L;
       RemoteBooks.clear(ctx);
       s.shutdown();
@@ -847,6 +853,70 @@ public class RemoteBooksTest {
       assertNotNull(op116);
       assertEquals("content://local/op116", op116.url);
       assertEquals(100 * mb, op116.size);
+    }
+  }
+
+  @Test
+  public void rejectsNonZipHtmlPayloadEvenWithoutPkSignature() throws Exception {
+    byte[] htmlPortal =
+        "<html><body><h1>Captive Portal Login Required</h1></body></html>"
+            .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    MockWebServer s = new MockWebServer();
+    s.setDispatcher(
+        new Dispatcher() {
+          public MockResponse dispatch(RecordedRequest r) {
+            return range(htmlPortal, r, 512_000);
+          }
+        });
+    s.start();
+    Context ctx = RuntimeEnvironment.getApplication();
+    RemoteBooks.clear(ctx);
+    String url = s.url("/pikpak/captive-portal.zip").toString();
+    try {
+      try {
+        RemoteBooks.download(ctx, url, "", quiet());
+        fail("HTML captive portal response must never be saved as a valid .zip");
+      } catch (IOException expected) {
+        assertFalse(RemoteBooks.has(ctx, url));
+      }
+    } finally {
+      RemoteBooks.clear(ctx);
+      s.shutdown();
+    }
+  }
+
+  @Test
+  public void probeReusesCachedCdnDirectLinkWithoutExtraGatewayRoundTrip() throws Exception {
+    byte[] zipBytes = makeTinyZip("cached-cdn", 128_000);
+    AtomicInteger gatewayHits = new AtomicInteger();
+    AtomicInteger cdnHits = new AtomicInteger();
+    MockWebServer s = new MockWebServer();
+    s.setDispatcher(
+        new Dispatcher() {
+          public MockResponse dispatch(RecordedRequest r) {
+            if (r.getPath().startsWith("/cdn/")) {
+              cdnHits.incrementAndGet();
+              return range(zipBytes, r, 512_000);
+            }
+            gatewayHits.incrementAndGet();
+            return new MockResponse().setResponseCode(302).setHeader("Location", "/cdn/cached.zip");
+          }
+        });
+    s.start();
+    Context ctx = RuntimeEnvironment.getApplication();
+    RemoteBooks.clear(ctx);
+    String url = s.url("/dav/cached.zip").toString();
+    String cdnUrl = s.url("/cdn/cached.zip").toString();
+    try {
+      WebDav.rememberDirect(url, cdnUrl, false, "\"e1\"", "", zipBytes.length);
+      File out = RemoteBooks.download(ctx, url, WebDav.auth("u", "p"), quiet());
+      assertArrayEquals(zipBytes, java.nio.file.Files.readAllBytes(out.toPath()));
+      assertEquals("cached CDN direct link should skip gateway probe", 0, gatewayHits.get());
+      assertTrue(cdnHits.get() >= 1);
+    } finally {
+      WebDav.forgetDirect(url);
+      RemoteBooks.clear(ctx);
+      s.shutdown();
     }
   }
 }

@@ -67,7 +67,16 @@ final class Reader extends View {
   final Map<Integer, String> errors = new HashMap<>();
   final RectF drawRect = new RectF();
   final Matrix shadowMatrix = new Matrix();
+  final LinearGradient curlShadow =
+      new LinearGradient(0, 0, 1, 0, 0x58000000, 0, Shader.TileMode.CLAMP);
+  final Matrix curlShadowShaderMatrix = new Matrix();
   final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+  final int touchSlop;
+  boolean pagesDirty = true;
+  int preparedPage = -1, preparedMode = -1, preparedErrors = -1, preparedLandscapeCount = -1;
+  boolean preparedDual, preparedSolo;
+  int geoSettledPage = -1, geoSettledChecked = -1;
+  boolean geoSettledDual, geoSettledSolo;
   final GestureDetector immediateTaps, centerDoubleTaps;
   GestureDetector activeTaps;
   boolean doubleZoom, pinchZoom, tapTurn, swipeTurn, longPressVolume = true, brightnessGesture;
@@ -196,6 +205,8 @@ final class Reader extends View {
     boolean changed =
         wasWide != landscape.get(page) || !Arrays.equals(beforeSpread, spread(page));
     if (changed) {
+      pagesDirty = true;
+      geoSettledPage = -1;
       host.readerStatus();
       if (requestRedraw) invalidate();
     }
@@ -204,8 +215,17 @@ final class Reader extends View {
 
   void inspectGeometry() {
     if (closed || checking || target >= 0 || !dual() || checked >= count()) return;
+    boolean curDual = dual();
+    if (geoSettledPage == page
+        && geoSettledChecked == checked
+        && geoSettledDual == curDual
+        && geoSettledSolo == solo) return;
     final int[] batch = nextGeometryBatch(page);
     if (batch == null) {
+      geoSettledPage = page;
+      geoSettledChecked = checked;
+      geoSettledDual = curDual;
+      geoSettledSolo = solo;
       saveGeometry();
       return;
     }
@@ -255,7 +275,7 @@ final class Reader extends View {
     }
     landscape =
         BitSet.valueOf(android.util.Base64.decode(host.prefs.getString(geometryKey, ""), 2));
-    setLayerType(View.LAYER_TYPE_HARDWARE, null);
+    touchSlop = ViewConfiguration.get(host).getScaledTouchSlop();
     previousWindowBrightness = host.getWindow().getAttributes().screenBrightness;
     fling = new OverScroller(host);
     GestureDetector.SimpleOnGestureListener taps =
@@ -374,6 +394,7 @@ final class Reader extends View {
 
   boolean handleLongPressAt(float x) {
     if (!longPressVolume
+        || mode == 3
         || closed
         || pinched
         || brightnessDrag
@@ -481,6 +502,13 @@ final class Reader extends View {
     readSettings();
     if (mode == 3) window.clear();
     else images.evictAll();
+    if (effect != 0 && tapEffect != 0) {
+      front = null;
+      back = null;
+      leavesReady = false;
+    }
+    pagesDirty = true;
+    geoSettledPage = -1;
     resetZoom();
     scrollY = 0;
     invalidate();
@@ -498,6 +526,8 @@ final class Reader extends View {
   void seek(int p) {
     cancelTurn();
     page = Math.max(0, Math.min(count() - 1, p));
+    pagesDirty = true;
+    geoSettledPage = -1;
     scrollY = 0;
     resetZoom();
     flushDeferredLandscape(false);
@@ -547,6 +577,8 @@ final class Reader extends View {
   protected void onSizeChanged(int w, int h, int oldW, int oldH) {
     cancelTurn();
     resetZoom();
+    pagesDirty = true;
+    geoSettledPage = -1;
     if (mode == 3) {
       if (oldW > 0) scrollY = scrollY * w / oldW;
       else if (host.prefs.getInt("scrollPage-" + book.id, -1) == page)
@@ -595,7 +627,10 @@ final class Reader extends View {
     loading.remove(i);
     if (closed) return;
     if (mode == 3) images.put(i, b);
-    else window.loaded(i, b);
+    else {
+      window.loaded(i, b);
+      if (target < 0) window.present(spread(page));
+    }
     resumeTurn();
     if (host.overlay != null) host.refreshReaderImageInfo();
     invalidate();
@@ -692,7 +727,20 @@ final class Reader extends View {
 
   protected void onDraw(Canvas c) {
     if (closed) return;
-    if (mode != 3 && target < 0) preparePages();
+    if (mode != 3 && target < 0) {
+      boolean curDual = dual();
+      int curErr = errors.size();
+      int curWide = landscape.cardinality();
+      if (pagesDirty
+          || preparedPage != page
+          || preparedMode != mode
+          || preparedDual != curDual
+          || preparedSolo != solo
+          || preparedErrors != curErr
+          || preparedLandscapeCount != curWide) {
+        preparePages();
+      }
+    }
     c.save();
     c.translate(panX, panY);
     c.scale(zoom, zoom, getWidth() / 2f, getHeight() / 2f);
@@ -731,6 +779,13 @@ final class Reader extends View {
       }
     }
     window.present(current);
+    pagesDirty = false;
+    preparedPage = page;
+    preparedMode = mode;
+    preparedDual = dual();
+    preparedSolo = solo;
+    preparedErrors = errors.size();
+    preparedLandscapeCount = landscape.cardinality();
   }
 
   void clearLeaves() {
@@ -836,9 +891,11 @@ final class Reader extends View {
     }
     float ridge = spine + side * (pivot + radius), extent = Math.max(1, radius * .75f);
     paint.setColor(-1);
-    paint.setShader(
-        new LinearGradient(
-            ridge, 0, ridge + side * extent, 0, 0x58000000, 0, Shader.TileMode.CLAMP));
+    curlShadowShaderMatrix.reset();
+    curlShadowShaderMatrix.setScale(side * extent, 1f);
+    curlShadowShaderMatrix.postTranslate(ridge, 0f);
+    curlShadow.setLocalMatrix(curlShadowShaderMatrix);
+    paint.setShader(curlShadow);
     c.save();
     shadowMatrix.reset();
     shadowMatrix.setSkew(side * slant / h, 0, ridge, touchAnchor * h);
@@ -870,15 +927,24 @@ final class Reader extends View {
       int sign,
       float y,
       float slant) {
-    float theta = Math.max(0, Math.min((float) Math.PI, d / radius));
-    float x =
-        d < 0
-            ? hinge + d
-            : hinge + radius * (float) Math.sin(theta) - Math.max(0, d - (float) Math.PI * radius);
-    mesh[2 * i] = spine + sign * x;
-    mesh[2 * i + 1] = y + slant * .08f * (1 - (float) Math.cos(theta));
-    int shade = 255 - (int) (70 * Math.sin(theta));
-    light[i] = Color.rgb(shade, shade, shade);
+    final float arc = (float) Math.PI * radius;
+    if (d <= 0f) {
+      mesh[2 * i] = spine + sign * (hinge + d);
+      mesh[2 * i + 1] = y;
+      light[i] = Color.WHITE;
+    } else if (d >= arc) {
+      mesh[2 * i] = spine + sign * (hinge - (d - arc));
+      mesh[2 * i + 1] = y + slant * .16f;
+      light[i] = Color.WHITE;
+    } else {
+      float theta = d / radius;
+      float sin = (float) Math.sin(theta);
+      float cos = (float) Math.cos(theta);
+      mesh[2 * i] = spine + sign * (hinge + radius * sin);
+      mesh[2 * i + 1] = y + slant * .08f * (1f - cos);
+      int shade = 255 - (int) (70f * sin);
+      light[i] = Color.rgb(shade, shade, shade);
+    }
   }
 
   int lastFling;
@@ -977,9 +1043,18 @@ final class Reader extends View {
       float aspect = b.getWidth() / (float) b.getHeight();
       overflow = Math.max(overflow, fit == 1 ? w / aspect - h : h * aspect - w);
     }
-    if (overflow <= 1 || (fit == 1 && Math.abs(dy) < Math.abs(dx))) return false;
-    if (fit == 1) fitPanY = Math.max(-1, Math.min(1, fitPanY + dy * 2 / overflow));
-    else fitPanX = Math.max(-1, Math.min(1, fitPanX + dx * 2 / overflow));
+    if (overflow <= 1
+        || (fit == 1 && Math.abs(dy) < Math.abs(dx))
+        || (fit == 2 && Math.abs(dx) < Math.abs(dy))) return false;
+    if (fit == 1) {
+      float next = Math.max(-1, Math.min(1, fitPanY + dy * 2 / overflow));
+      if (Math.abs(next - fitPanY) < 1e-4f) return false;
+      fitPanY = next;
+    } else {
+      float next = Math.max(-1, Math.min(1, fitPanX + dx * 2 / overflow));
+      if (Math.abs(next - fitPanX) < 1e-4f) return false;
+      fitPanX = next;
+    }
     invalidate();
     return true;
   }
@@ -1006,6 +1081,7 @@ final class Reader extends View {
       touchAnchor = Math.max(0, Math.min(1, y / getHeight()));
       if (!skipTouch
           && longPressVolume
+          && mode != 3
           && zoom <= 1.05f
           && !center(x)) {
         edgeLongPressArmed = true;
@@ -1026,7 +1102,7 @@ final class Reader extends View {
       float dx = x - downX;
       float dy = y - downY;
       if (edgeLongPressArmed) {
-        float holdTol = host.dp(28);
+        float holdTol = host.dp(18);
         if (dx * dx + dy * dy > holdTol * holdTol) cancelEdgeLongPress();
       }
       if (!brightnessDrag
@@ -1064,9 +1140,9 @@ final class Reader extends View {
       } else if (!panFit(x - lastX, y - lastY)
           && swipeTurn
           && (drag
-              || Math.abs(dx) > ViewConfiguration.get(host).getScaledTouchSlop()
+              || Math.abs(dx) > touchSlop
                   && Math.abs(dx) > Math.abs(dy))) {
-        if (!edgeLongPressArmed || Math.abs(dx) > host.dp(28)) {
+        if (!edgeLongPressArmed || Math.abs(dx) > host.dp(18)) {
           cancelEdgeLongPress();
           int dir = (rtl ? dx : -dx) > 0 ? 1 : -1;
           if (!drag) {
@@ -1194,6 +1270,8 @@ final class Reader extends View {
     if (commit && target >= 0) {
       window.present(spread(target));
       page = spread(target)[0];
+      pagesDirty = true;
+      geoSettledPage = -1;
       save();
     }
     target = -1;

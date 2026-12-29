@@ -763,6 +763,11 @@ public final class Main extends Activity {
               grp, title, list, coverBook, bytes, latest, completeCount, partialCount, orphan));
     }
 
+    sortRemoteCacheGroups(result, sortMode);
+    return result;
+  }
+
+  static void sortRemoteCacheGroups(List<RemoteCacheGroup> result, int sortMode) {
     result.sort(
         (a, b) -> {
           if (sortMode == CACHE_SORT_NAME) {
@@ -778,18 +783,17 @@ public final class Main extends Activity {
           if (c != 0) return c;
           return Order.natural(a.title, b.title);
         });
-    return result;
   }
 
   int deleteRemoteCacheFiles(Collection<String> fileNames) {
-    if (loadingBook) abortActiveDownload();
+    DownloadService.cancelByFileNames(this, fileNames);
     int removed = RemoteBooks.deleteAll(this, fileNames);
     if (removed > 0) refreshRemoteEntries();
     return removed;
   }
 
   void clearAllRemoteCache() {
-    if (loadingBook) abortActiveDownload();
+    if (loadingBook || DownloadService.isRunning()) abortActiveDownload();
     RemoteBooks.clear(this);
     refreshRemoteEntries();
   }
@@ -834,6 +838,8 @@ public final class Main extends Activity {
     final int danger = dark ? 0xffff7b7b : 0xffc62828;
 
     Runnable[] rebuildRef = new Runnable[1];
+    Runnable[] renderOnlyRef = new Runnable[1];
+    final int[] loadGen = {0};
     Runnable updateButtons =
         () -> {
           AlertDialog dlg = holder[0];
@@ -916,10 +922,9 @@ public final class Main extends Activity {
                 .setNegativeButton("취소", null)
                 .show();
 
-    rebuildRef[0] =
+    renderOnlyRef[0] =
         () -> {
-          currentGroups.clear();
-          currentGroups.addAll(buildRemoteCacheGroups(sortMode[0]));
+          sortRemoteCacheGroups(currentGroups, sortMode[0]);
 
           Set<String> validFiles = new HashSet<>();
           int completeCount = 0, partialCount = 0;
@@ -968,7 +973,7 @@ public final class Main extends Activity {
             sortChip.setOnClickListener(
                 v -> {
                   sortMode[0] = (sortMode[0] + 1) % CACHE_SORT_NAMES.length;
-                  rebuildRef[0].run();
+                  renderOnlyRef[0].run();
                 });
             chipRow.addView(sortChip);
 
@@ -1100,7 +1105,7 @@ public final class Main extends Activity {
                 v -> {
                   if (expanded.contains(group.grp)) expanded.remove(group.grp);
                   else expanded.add(group.grp);
-                  rebuildRef[0].run();
+                  renderOnlyRef[0].run();
                 });
             listBox.addView(headerRow, -1, -2);
 
@@ -1155,6 +1160,27 @@ public final class Main extends Activity {
             }
           }
           updateButtons.run();
+        };
+
+    rebuildRef[0] =
+        () -> {
+          final int gen = ++loadGen[0];
+          final int modeSnapshot = sortMode[0];
+          if (currentGroups.isEmpty()) {
+            summaryView.setText("보관함 확인 중…");
+            chipScroll.setVisibility(View.GONE);
+          }
+          worker.execute(
+              () -> {
+                List<RemoteCacheGroup> loaded = buildRemoteCacheGroups(modeSnapshot);
+                runOnUiThread(
+                    () -> {
+                      if (isDestroyed() || gen != loadGen[0]) return;
+                      currentGroups.clear();
+                      currentGroups.addAll(loaded);
+                      renderOnlyRef[0].run();
+                    });
+              });
         };
 
     rebuildRef[0].run();
@@ -2884,6 +2910,7 @@ public final class Main extends Activity {
     final TextView name, sub;
     CoverItem item;
     int secIndex = -1, itemIndex = -1;
+    int boundRemoteState = -1, boundRemoteThemeHash;
     ObjectAnimator wiggle;
 
     TileHolder(LinearLayout root, ImageView img, TextView name, TextView sub) {
@@ -3051,6 +3078,13 @@ public final class Main extends Activity {
 
     void fitTwoRows(ListView listView) {
       if (listView.getWidth() <= 0 || listView.getHeight() <= 0) return;
+      if (sections.size() > 1 || rows.size() > 3) {
+        if (fitCoverHeightPx != 0) {
+          fitCoverHeightPx = 0;
+          notifyDataSetChanged();
+        }
+        return;
+      }
       int bookRows = 0;
       int headerRows = 0;
       for (SectionRow r : rows) {
@@ -3254,7 +3288,7 @@ public final class Main extends Activity {
           loadCover(h.img, item.book);
           h.name.setText(item.title);
           h.sub.setText(item.subtitle);
-          remoteMark(h.sub, item.remoteState);
+          remoteMark(h, item.remoteState);
           boolean isDragged = arrangeMode && item.book.id == draggedBookId;
           h.root.setAlpha(isDragged ? 0.16f : 1f);
           h.syncWiggle(arrangeMode && !isDragged, item.book.id + c);
@@ -3762,12 +3796,11 @@ public final class Main extends Activity {
     }
     final ListView listView = shelfList;
     final StarSectionAdapter adapter = sectionAdapter;
-    final android.os.Handler mainHandler = new android.os.Handler(android.os.Looper.getMainLooper());
     listView.addOnLayoutChangeListener(
         (v, left, top, right, bottom, ol, ot, or, ob) -> {
           int w = right - left;
           if (w > 0 && w != or - ol) adapter.setAvailableWidth(w);
-          mainHandler.post(() -> adapter.fitTwoRows(listView));
+          handler.post(() -> adapter.fitTwoRows(listView));
         });
     pane.addView(listView, -1, -1);
     listView.setSelectionFromTop(gridIndex, gridOffset);
@@ -3889,7 +3922,7 @@ public final class Main extends Activity {
             loadCover(h.img, item.book);
             h.name.setText(item.title);
             h.sub.setText(item.subtitle);
-            remoteMark(h.sub, item.remoteState);
+            remoteMark(h, item.remoteState);
             return h.root;
           }
         };
@@ -3897,10 +3930,9 @@ public final class Main extends Activity {
     gridAdapter = adapter;
     gridVolumes = volumes;
     g.setAdapter(adapter);
-    final android.os.Handler mainHandler = new android.os.Handler(android.os.Looper.getMainLooper());
     g.addOnLayoutChangeListener(
         (v, l, t, r, b, ol, ot, or, ob) ->
-            mainHandler.post(() -> fitTwoRows(g, list.size(), adapter, fitCoverH)));
+            handler.post(() -> fitTwoRows(g, list.size(), adapter, fitCoverH)));
     g.setOnItemClickListener(
         (p, v, pos, id) -> {
           remember();
@@ -3951,6 +3983,15 @@ public final class Main extends Activity {
                 });
           }
         });
+  }
+
+  /** 직전 바인딩된 원격 상태·테마가 같으면 Drawable 재할당과 requestLayout()을 생략한다. */
+  void remoteMark(TileHolder h, int remoteState) {
+    int themeHash = (muted * 31) ^ remoteCachedColor();
+    if (h.boundRemoteState == remoteState && h.boundRemoteThemeHash == themeHash) return;
+    remoteMark(h.sub, remoteState);
+    h.boundRemoteState = remoteState;
+    h.boundRemoteThemeHash = themeHash;
   }
 
   /** 기기 밖(PC 원격·Windows 공유) 책이면 아래 줄 오른쪽에 구름 아이콘을 붙인다. 보관함에 받아 둔 책은 파랗게 채운다. */
@@ -4911,19 +4952,27 @@ public final class Main extends Activity {
         preselectedGrp != null && groups.containsKey(preselectedGrp)
             ? Order.seriesKey(seriesDisplayName(preselectedGrp, groups.get(preselectedGrp)))
             : "";
+    final Map<String, String> displayNames = new HashMap<>(allKeys.size() * 2);
+    final Map<String, String> seriesKeys =
+        anchorTitle.isEmpty() ? Collections.emptyMap() : new HashMap<>(allKeys.size() * 2);
+    for (String k : allKeys) {
+      String disp = seriesDisplayName(k, groups.get(k));
+      displayNames.put(k, disp);
+      if (!anchorTitle.isEmpty()) seriesKeys.put(k, Order.seriesKey(disp));
+    }
     allKeys.sort(
         (a, b) -> {
+          if (a.equals(b)) return 0;
           if (a.equals(preselectedGrp)) return -1;
           if (b.equals(preselectedGrp)) return 1;
           if (!anchorTitle.isEmpty()) {
-            String ka = Order.seriesKey(seriesDisplayName(a, groups.get(a)));
-            String kb = Order.seriesKey(seriesDisplayName(b, groups.get(b)));
+            String ka = seriesKeys.getOrDefault(a, "");
+            String kb = seriesKeys.getOrDefault(b, "");
             boolean simA = ka.contains(anchorTitle) || anchorTitle.contains(ka);
             boolean simB = kb.contains(anchorTitle) || anchorTitle.contains(kb);
             if (simA != simB) return simA ? -1 : 1;
           }
-          return Order.natural(
-              seriesDisplayName(a, groups.get(a)), seriesDisplayName(b, groups.get(b)));
+          return Order.natural(displayNames.getOrDefault(a, ""), displayNames.getOrDefault(b, ""));
         });
 
     LinkedHashSet<String> checked = new LinkedHashSet<>();

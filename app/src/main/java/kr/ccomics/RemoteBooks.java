@@ -389,9 +389,107 @@ final class RemoteBooks {
     return removed;
   }
 
+  /** 디렉터리 1회 스캔으로 다수 권의 보관 여부·용량·미완료 진행률을 O(1) 메모리 조회하는 스냅샷. */
+  static final class DirSnapshot {
+    final Set<String> completeFiles;
+    final Map<String, Long> totalBytesByBase;
+    final Map<String, File> partFiles;
+    final Map<String, File> piecesFiles;
+    final Map<String, Integer> partialPctCache = new HashMap<>();
+
+    DirSnapshot(
+        Set<String> completeFiles,
+        Map<String, Long> totalBytesByBase,
+        Map<String, File> partFiles,
+        Map<String, File> piecesFiles) {
+      this.completeFiles = completeFiles;
+      this.totalBytesByBase = totalBytesByBase;
+      this.partFiles = partFiles;
+      this.piecesFiles = piecesFiles;
+    }
+
+    boolean has(String url) {
+      return completeFiles.contains(fileName(url));
+    }
+
+    boolean hasAny(String url) {
+      String base = fileName(url);
+      return completeFiles.contains(base)
+          || partFiles.containsKey(base)
+          || piecesFiles.containsKey(base);
+    }
+
+    long itemBytes(String url) {
+      Long v = totalBytesByBase.get(fileName(url));
+      return v == null ? 0L : v;
+    }
+
+    int partialPercent(String url) {
+      String base = fileName(url);
+      if (completeFiles.contains(base)) return 100;
+      Integer cached = partialPctCache.get(base);
+      if (cached != null) return cached;
+      File part = partFiles.get(base);
+      File pieces = piecesFiles.get(base);
+      if (part == null && pieces == null) {
+        partialPctCache.put(base, -1);
+        return -1;
+      }
+      long total = part != null && part.isFile() ? part.length() : 0;
+      int pct = 0;
+      if (total > 0 && pieces != null && pieces.isFile()) {
+        PieceInfo info = loadPiecesInfo(pieces, total);
+        if (info.pieceSize > 0) {
+          int count = (int) ((total + info.pieceSize - 1) / info.pieceSize);
+          long got = 0;
+          for (int i = info.done.nextSetBit(0);
+              i >= 0 && i < count;
+              i = info.done.nextSetBit(i + 1))
+            got += Math.min(total, (long) (i + 1) * info.pieceSize) - (long) i * info.pieceSize;
+          pct = (int) Math.min(99, got * 100 / total);
+        }
+      }
+      partialPctCache.put(base, pct);
+      return pct;
+    }
+  }
+
+  static DirSnapshot snapshotDir(Context ctx) {
+    File d = new File(ctx.getFilesDir(), "remote-books");
+    File[] files = d.isDirectory() ? d.listFiles() : null;
+    if (files == null || files.length == 0) {
+      return new DirSnapshot(
+          Collections.emptySet(),
+          Collections.emptyMap(),
+          Collections.emptyMap(),
+          Collections.emptyMap());
+    }
+    Set<String> complete = new HashSet<>(files.length * 2);
+    Map<String, Long> bytes = new HashMap<>(files.length * 2);
+    Map<String, File> parts = new HashMap<>();
+    Map<String, File> pieces = new HashMap<>();
+    for (File f : files) {
+      if (!f.isFile()) continue;
+      String n = f.getName();
+      String base = baseName(n);
+      bytes.merge(base, f.length(), Long::sum);
+      if (n.equals(base) && n.endsWith(".zip")) complete.add(base);
+      else if (n.equals(base + ".part")) parts.put(base, f);
+      else if (n.equals(base + ".pieces")) pieces.put(base, f);
+    }
+    return new DirSnapshot(complete, bytes, parts, pieces);
+  }
+
   static void clear(Context ctx) {
     File[] files = dir(ctx).listFiles();
-    if (files != null) for (File f : files) f.delete();
+    if (files == null) return;
+    for (File f : files) {
+      String base = baseName(f.getName());
+      Object lock = LOCKS.computeIfAbsent(base, k -> new Object());
+      synchronized (lock) {
+        f.delete();
+      }
+    }
   }
 
   private static Request.Builder request(String url, String auth) {
@@ -418,8 +516,11 @@ final class RemoteBooks {
   }
 
   private static Response executeTracked(Call call, String url) throws IOException {
+    WebDav.waitPikPakCooldownIfNeeded(url);
     try {
-      return call.execute();
+      Response res = call.execute();
+      if (res.code() == 429) WebDav.notePikPakRateLimit(url, WebDav.retryDelayMs(res, 0));
+      return res;
     } catch (UnknownHostException | ConnectException | SocketTimeoutException e) {
       if (WebDav.isPikPak(url))
         throw new IOException("PikPak 서버에 연결할 수 없습니다. 인터넷 연결과 서버 주소를 확인하세요.");
@@ -453,6 +554,12 @@ final class RemoteBooks {
 
   private static ProbeResult probe(String url, String auth, Cancel cancel, Progress progress)
       throws IOException {
+    // 302 리디렉션으로 얻은 CDN 직링크 캐시가 살아 있으면 게이트웨이 왕복을 생략한다.
+    WebDav.DirectTarget cached = WebDav.cachedDirect(url);
+    if (cached != null && cached.size > 0 && !cached.directUrl.equals(url)) {
+      return new ProbeResult(
+          cached.size, cached.directUrl, cached.needsAuth, cached.etag, cached.lastMod);
+    }
     boolean pikpak = WebDav.isPikPak(url);
     IOException last = null;
     for (int attempt = 0; attempt < ATTEMPTS; attempt++) {
@@ -543,6 +650,8 @@ final class RemoteBooks {
 
   /** 단위 테스트에서 재시도 백오프 대기만 단축할 때 사용한다(운영은 -1). */
   static volatile long testRetryDelayMs = -1L;
+  /** 단위 테스트에서 순수 난수 바이너리 전송만 검증할 때 ZIP 구조 검증을 생략하는 스위치(운영은 항상 false). */
+  static volatile boolean testAllowNonZipForTest = false;
 
   private static void pause(int attempt, Cancel cancel, Progress progress)
       throws CancelledException {
@@ -906,8 +1015,8 @@ final class RemoteBooks {
         }
         if (done.cardinality() < pieces)
           throw new Incomplete("일부 조각을 받지 못했습니다.", received.get(), total);
-        // ZIP 목차 무결성을 먼저 확인해 손상본·혼합본이 보관함에 남지 않게 차단한다.
-        if (Archive.volumeFile(url) && isZipSignatureCandidate(part)) {
+        // ZIP 목차 무결성을 항상 확인해 손상본·비-ZIP(HTML 등)·혼합본이 보관함에 남지 않게 차단한다.
+        if (Archive.volumeFile(url) && !testAllowNonZipForTest) {
           try {
             Archive.verifyZipFile(part);
           } catch (IOException badZip) {
@@ -926,28 +1035,6 @@ final class RemoteBooks {
         return out;
       }
       throw new IOException("원격 파일을 저장하지 못했습니다.");
-    }
-  }
-
-  /** 테스트용 더미 바이너리(.zip 확장자지만 ZIP 시그니처가 없는 순수 난수 배열)와 실제 ZIP을 구분한다. */
-  private static boolean isZipSignatureCandidate(File file) {
-    if (file == null || file.length() < 22) return false;
-    try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
-      int b0 = raf.read(), b1 = raf.read();
-      if (b0 == 'P' && b1 == 'K') return true;
-      long len = raf.length();
-      int tail = (int) Math.min(len, 4096);
-      byte[] buf = new byte[tail];
-      raf.seek(len - tail);
-      raf.readFully(buf);
-      for (int i = tail - 22; i >= 0; i--) {
-        if (buf[i] == 0x50 && buf[i + 1] == 0x4b && buf[i + 2] == 0x05 && buf[i + 3] == 0x06) {
-          return true;
-        }
-      }
-      return false;
-    } catch (IOException e) {
-      return false;
     }
   }
 }

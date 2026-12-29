@@ -36,6 +36,7 @@ public class DownloadServiceTest {
     s.start();
     Context ctx = RuntimeEnvironment.getApplication();
     RemoteBooks.clear(ctx);
+    RemoteBooks.testAllowNonZipForTest = true;
     DownloadService.setListener(null);
     String url = s.url("/pikpak/bg-vol.zip").toString();
     try {
@@ -62,6 +63,7 @@ public class DownloadServiceTest {
       assertTrue(DownloadService.consumePendingRefresh());
       ctrl.destroy();
     } finally {
+      RemoteBooks.testAllowNonZipForTest = false;
       DownloadService.cancelActive(ctx);
       RemoteBooks.clear(ctx);
       s.shutdown();
@@ -127,6 +129,7 @@ public class DownloadServiceTest {
     s.start();
     Context ctx = RuntimeEnvironment.getApplication();
     RemoteBooks.clear(ctx);
+    RemoteBooks.testAllowNonZipForTest = true;
     DownloadService.setListener(null);
     String u5 = s.url("/pikpak/vol5.zip").toString();
     String u6 = s.url("/pikpak/vol6.zip").toString();
@@ -154,6 +157,7 @@ public class DownloadServiceTest {
       assertTrue("vol5 should complete without being cancelled", RemoteBooks.has(ctx, u5));
       assertTrue("vol6 should also complete from queue", RemoteBooks.has(ctx, u6));
     } finally {
+      RemoteBooks.testAllowNonZipForTest = false;
       DownloadService.cancelActive(ctx);
       RemoteBooks.clear(ctx);
       s.shutdown();
@@ -177,6 +181,7 @@ public class DownloadServiceTest {
     s.start();
     Context ctx = RuntimeEnvironment.getApplication();
     RemoteBooks.clear(ctx);
+    RemoteBooks.testAllowNonZipForTest = true;
     DownloadService.setListener(null);
     String u1 = s.url("/pikpak/first.zip").toString();
     String u2 = s.url("/pikpak/second.zip").toString();
@@ -201,6 +206,7 @@ public class DownloadServiceTest {
       assertTrue("second volume should also finish caching", RemoteBooks.has(ctx, u2));
       assertEquals(12L, DownloadService.consumePendingOpenBookId());
     } finally {
+      RemoteBooks.testAllowNonZipForTest = false;
       DownloadService.cancelActive(ctx);
       RemoteBooks.clear(ctx);
       s.shutdown();
@@ -273,6 +279,7 @@ public class DownloadServiceTest {
     s.start();
     Context ctx = RuntimeEnvironment.getApplication();
     RemoteBooks.clear(ctx);
+    RemoteBooks.testAllowNonZipForTest = true;
     DownloadService.setListener(null);
     String u1 = s.url("/pikpak/missing1.zip").toString();
     String u2 = s.url("/pikpak/ok2.zip").toString();
@@ -293,6 +300,7 @@ public class DownloadServiceTest {
       assertTrue("second volume should still succeed after first failed", RemoteBooks.has(ctx, u2));
       assertTrue("third volume should still succeed after first failed", RemoteBooks.has(ctx, u3));
     } finally {
+      RemoteBooks.testAllowNonZipForTest = false;
       DownloadService.cancelActive(ctx);
       RemoteBooks.clear(ctx);
       s.shutdown();
@@ -368,6 +376,7 @@ public class DownloadServiceTest {
     s.start();
     Context ctx = RuntimeEnvironment.getApplication();
     RemoteBooks.clear(ctx);
+    RemoteBooks.testAllowNonZipForTest = true;
     DownloadService.testConcurrentOverride = 3;
     DownloadService.setListener(
         new DownloadService.Listener() {
@@ -409,6 +418,7 @@ public class DownloadServiceTest {
       assertTrue("expected full parallel connections across books, peakReqs=" + peakReqs.get(), peakReqs.get() >= 6);
       assertTrue("expected multi-book banner text, got: " + multiBanner.get(), multiBanner.get().contains("권 동시"));
     } finally {
+      RemoteBooks.testAllowNonZipForTest = false;
       DownloadService.testConcurrentOverride = 0;
       DownloadService.setListener(null);
       DownloadService.cancelActive(ctx);
@@ -444,6 +454,7 @@ public class DownloadServiceTest {
     s.start();
     Context ctx = RuntimeEnvironment.getApplication();
     RemoteBooks.clear(ctx);
+    RemoteBooks.testAllowNonZipForTest = true;
     DownloadService.testConcurrentOverride = 3;
     List<DownloadService.Target> targets = new ArrayList<>();
     for (int i = 0; i < 4; i++) {
@@ -497,6 +508,7 @@ public class DownloadServiceTest {
       assertEquals(3, doneSnap.items.size());
     } finally {
       holdSecond.countDown();
+      RemoteBooks.testAllowNonZipForTest = false;
       DownloadService.testConcurrentOverride = 0;
       DownloadService.setListener(null);
       DownloadService.cancelActive(ctx);
@@ -542,6 +554,7 @@ public class DownloadServiceTest {
     s.start();
     Context ctx = RuntimeEnvironment.getApplication();
     RemoteBooks.clear(ctx);
+    RemoteBooks.testAllowNonZipForTest = true;
     RemoteBooks.testRetryDelayMs = 15L;
     DownloadService.autoRetryCooldownMs = 30L;
     DownloadService.setListener(null);
@@ -580,10 +593,167 @@ public class DownloadServiceTest {
       assertArrayEquals(
           bytes2, java.nio.file.Files.readAllBytes(RemoteBooks.file(ctx, uManual).toPath()));
     } finally {
+      RemoteBooks.testAllowNonZipForTest = false;
       RemoteBooks.testRetryDelayMs = -1L;
       DownloadService.autoRetryCooldownMs = 1500L;
       DownloadService.cancelActive(ctx);
       RemoteBooks.clear(ctx);
+      s.shutdown();
+    }
+  }
+
+  @Test
+  public void bundleSecondVolumeClickAutoOpensChosenVolumeWhenOuterFinishes() throws Exception {
+    byte[] bundleBytes = new byte[2_200_000];
+    new Random(151).nextBytes(bundleBytes);
+    CountDownLatch hold = new CountDownLatch(1);
+    MockWebServer s = new MockWebServer();
+    s.setDispatcher(
+        new Dispatcher() {
+          public MockResponse dispatch(RecordedRequest r) {
+            if (!"bytes=0-0".equals(r.getHeader("Range"))) {
+              try {
+                hold.await(3, TimeUnit.SECONDS);
+              } catch (InterruptedException ignored) {
+              }
+            }
+            return RemoteBooksTest.range(bundleBytes, r, 512_000);
+          }
+        });
+    s.start();
+    Context ctx = RuntimeEnvironment.getApplication();
+    RemoteBooks.clear(ctx);
+    RemoteBooks.testAllowNonZipForTest = true;
+    java.util.concurrent.atomic.AtomicLong openedBookId =
+        new java.util.concurrent.atomic.AtomicLong();
+    DownloadService.setListener(
+        new DownloadService.Listener() {
+          public void onDownloadProgress(int sessionId, String bannerText) {}
+
+          public void onDownloadBookSaved(int sessionId, long bookId, boolean openNow) {
+            if (openNow) openedBookId.set(bookId);
+          }
+
+          public void onDownloadFinished(
+              int sessionId, long openBookId, int completedCount, boolean batch) {}
+
+          public void onDownloadFailed(int sessionId, Exception error, boolean batch) {}
+
+          public void onDownloadCancelled(int sessionId) {}
+        });
+    String outer = s.url("/pikpak/bundle.zip").toString();
+    String v1 = Archive.nested(outer, "01.zip");
+    String v2 = Archive.nested(outer, "02.zip");
+    try {
+      DownloadService.startSingle(ctx, new DownloadService.Target(501L, v1, "묶음 1권", ""));
+      Thread.sleep(100);
+      // 1권을 받는 중 같은 묶음의 2권(502)을 누르면 완료 시 2권이 자동 열려야 한다.
+      DownloadService.startSingle(ctx, new DownloadService.Target(502L, v2, "묶음 2권", ""));
+      hold.countDown();
+      long deadline = System.currentTimeMillis() + 10_000;
+      while (DownloadService.isRunning() && System.currentTimeMillis() < deadline) {
+        Thread.sleep(30);
+      }
+      assertFalse(DownloadService.isRunning());
+      assertEquals(502L, openedBookId.get());
+    } finally {
+      hold.countDown();
+      RemoteBooks.testAllowNonZipForTest = false;
+      DownloadService.setListener(null);
+      DownloadService.cancelActive(ctx);
+      RemoteBooks.clear(ctx);
+      s.shutdown();
+    }
+  }
+
+  @Test
+  public void onTimeoutStopsServiceEvenWhileScanIsRunning() throws Exception {
+    CountDownLatch blockScan = new CountDownLatch(1);
+    MockWebServer s = new MockWebServer();
+    s.setDispatcher(
+        new Dispatcher() {
+          public MockResponse dispatch(RecordedRequest r) {
+            try {
+              blockScan.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+            }
+            return new MockResponse().setResponseCode(500);
+          }
+        });
+    s.start();
+    Context ctx = RuntimeEnvironment.getApplication();
+    try (Library lib = new Library(ctx)) {
+      String root = s.url("/ccomics/").toString();
+      lib.exec("INSERT INTO sources(id,url,user,secret) VALUES(1,?,'u','')", root);
+      lib.httpAuths.put(1L, WebDav.auth("u", "p"));
+      DownloadService.enqueueScan(ctx, lib, Collections.singletonList(1L));
+      assertTrue(DownloadService.isScanning());
+
+      ServiceController<DownloadService> ctrl =
+          Robolectric.buildService(
+              DownloadService.class,
+              new Intent(ctx, DownloadService.class).setAction(DownloadService.ACTION_START));
+      ctrl.create().startCommand(0, 1);
+      ShadowService shadowSvc = Shadows.shadowOf(ctrl.get());
+      assertFalse(shadowSvc.isStoppedBySelf());
+
+      ctrl.get().onTimeout(1, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+      assertFalse(DownloadService.isScanning());
+      assertTrue("onTimeout must always call stopSelf", shadowSvc.isStoppedBySelf());
+      ctrl.destroy();
+    } finally {
+      blockScan.countDown();
+      DownloadService.cancelActive(ctx);
+      s.shutdown();
+    }
+  }
+
+  @Test
+  public void deleteRemoteCacheCancelsOnlyMatchingDownloadsAndKeepsUnrelatedRunning()
+      throws Exception {
+    CountDownLatch gate = new CountDownLatch(1);
+    MockWebServer s = new MockWebServer();
+    s.setDispatcher(
+        new Dispatcher() {
+          public MockResponse dispatch(RecordedRequest r) {
+            try {
+              gate.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+            }
+            return new MockResponse()
+                .setResponseCode(206)
+                .setHeader("Content-Range", "bytes 0-0/1048576")
+                .setBody("a");
+          }
+        });
+    s.start();
+    Main host = Robolectric.buildActivity(Main.class).get();
+    host.prefs = host.getSharedPreferences("selective-del-test", 0);
+    host.frame = new android.widget.FrameLayout(host);
+    host.setContentView(host.frame);
+    RemoteBooks.clear(host);
+    String activeUrl = s.url("/pikpak/active.zip").toString();
+    String unrelatedUrl = s.url("/pikpak/unrelated-done.zip").toString();
+    try {
+      assertTrue(RemoteBooks.file(host, unrelatedUrl).createNewFile());
+      DownloadService.startSingle(host, new DownloadService.Target(601L, activeUrl, "진행중권", ""));
+      host.loadingBook = true;
+      assertTrue(DownloadService.isRunning());
+
+      // 무관한 보관본 삭제 시 진행 중인 다운로드는 취소되지 않고 계속 유지되어야 한다.
+      int removed =
+          host.deleteRemoteCacheFiles(Collections.singletonList(RemoteBooks.fileName(unrelatedUrl)));
+      assertEquals(1, removed);
+      assertFalse(RemoteBooks.has(host, unrelatedUrl));
+      assertTrue("unrelated active download must keep running", DownloadService.isRunning());
+
+      // 진행 중인 파일 자체를 삭제 요청하면 그때만 해당 다운로드가 취소된다.
+      host.deleteRemoteCacheFiles(Collections.singletonList(RemoteBooks.fileName(activeUrl)));
+      assertFalse(DownloadService.isRunning());
+    } finally {
+      gate.countDown();
+      DownloadService.cancelActive(host);
+      RemoteBooks.clear(host);
       s.shutdown();
     }
   }

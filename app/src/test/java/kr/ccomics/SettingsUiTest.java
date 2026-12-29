@@ -235,6 +235,11 @@ public class SettingsUiTest {
     }
   }
 
+  private static void awaitWorkerAndUi(Main host) throws Exception {
+    host.worker.submit(() -> {}).get(5, java.util.concurrent.TimeUnit.SECONDS);
+    org.robolectric.shadows.ShadowLooper.idleMainLooper();
+  }
+
   @Test
   public void tempCacheRowShowsSizeAndConfirmsBeforeDeleting() throws Exception {
     Main host = Robolectric.buildActivity(Main.class).get();
@@ -250,6 +255,7 @@ public class SettingsUiTest {
     try (Library lib = new Library(host)) {
       host.db = lib;
       host.settings();
+      awaitWorkerAndUi(host);
       assertEquals(2L << 20, SettingsUi.tempCacheBytes(host));
       assertNotNull(findText(host.settingsOverlay, "2.0MB"));
 
@@ -273,6 +279,7 @@ public class SettingsUiTest {
         raf.setLength(1536L << 10); // 1.5MB
       }
       host.refreshSettingsView();
+      awaitWorkerAndUi(host);
       assertEquals(1536L << 10, SettingsUi.coverCacheBytes(host));
       assertNotNull(findText(host.settingsOverlay, "1.5MB"));
 
@@ -462,6 +469,69 @@ public class SettingsUiTest {
       assertEquals(
           android.widget.ImageView.ScaleType.FIT_CENTER,
           ((Main.TileHolder) detailTileFit.getTag()).img.getScaleType());
+    }
+  }
+
+  @Test
+  public void seriesManageFavAndDoneApplyToAllVolumesWhileDetailAppliesToSingleVolume()
+      throws Exception {
+    Main host = Robolectric.buildActivity(Main.class).get();
+    host.prefs = host.getSharedPreferences("series-manage-toggle-test", 0);
+    host.prefs.edit().clear().apply();
+    host.frame = new FrameLayout(host);
+    host.setContentView(host.frame);
+    host.theme();
+    try (Library lib = new Library(host)) {
+      host.db = lib;
+      lib.exec("INSERT INTO sources(id,url,user,secret) VALUES(1,'content://local/comics','','')");
+      lib.exec(
+          "INSERT INTO books(id,source,url,title,series,grp,size,changed,seen,pages,page,opened,done,fav) VALUES"
+              + "(1,1,'c://op1','원피스 1권','원피스','series:op',100,1,1,100,10,50,0,0),"
+              + "(2,1,'c://op2','원피스 2권','원피스','series:op',100,1,1,100,20,60,0,0),"
+              + "(3,1,'c://op3','원피스 3권','원피스','series:op',100,1,1,100,30,70,0,0)");
+      host.books = lib.books();
+      host.groups = new LinkedHashMap<>();
+      for (Library.Book b : host.books) {
+        host.groups.computeIfAbsent(b.grp, k -> new ArrayList<>()).add(b);
+      }
+      host.ensureEntries();
+
+      // 1) 메인 서재(작품 관리, selected="")에서 즐겨찾기/완독 ON -> 3권 전체에 적용
+      host.selected = "";
+      host.manage(host.books.get(0));
+      Switch favSw = findSwitch(host.settingsOverlay, "즐겨찾기");
+      Switch doneSw = findSwitch(host.settingsOverlay, "완독으로 표시");
+      assertNotNull(favSw);
+      assertNotNull(doneSw);
+      assertFalse(favSw.isChecked());
+      assertFalse(doneSw.isChecked());
+
+      favSw.performClick();
+      doneSw.performClick();
+      for (Library.Book b : lib.books()) {
+        assertTrue("all volumes should be favorited", b.fav);
+        assertTrue("all volumes should be marked done", b.done);
+      }
+
+      // 메인 서재에서 완독 OFF -> 3권 전체 미독 + 읽던 위치 초기화
+      doneSw.performClick();
+      for (Library.Book b : lib.books()) {
+        assertFalse("all volumes should be unmarked done", b.done);
+        assertEquals(0, b.page);
+        assertEquals(0L, b.opened);
+      }
+      host.closeSettings();
+
+      // 2) 권 상세(selected="series:op")에서 2권만 완독 ON -> 2권만 완독, 1·3권은 유지
+      host.selected = "series:op";
+      host.manage(host.books.get(1));
+      Switch detailDone = findSwitch(host.settingsOverlay, "완독으로 표시");
+      assertNotNull(detailDone);
+      assertFalse(detailDone.isChecked());
+      detailDone.performClick();
+      assertFalse(lib.get(1).done);
+      assertTrue(lib.get(2).done);
+      assertFalse(lib.get(3).done);
     }
   }
 }

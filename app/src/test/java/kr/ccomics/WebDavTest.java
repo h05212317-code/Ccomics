@@ -507,4 +507,102 @@ public class WebDavTest {
       s.shutdown();
     }
   }
+
+  @Test
+  public void nestedBundleQuickScanReusesDirectCacheAndPrefetchesOnlyCoverRange() throws Exception {
+    android.graphics.Bitmap bmp =
+        android.graphics.Bitmap.createBitmap(16, 24, android.graphics.Bitmap.Config.ARGB_8888);
+    ByteArrayOutputStream png = new ByteArrayOutputStream();
+    bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, png);
+    bmp.recycle();
+    byte[] coverBytes = png.toByteArray();
+    byte[] filler = new byte[300_000];
+    new Random(31).nextBytes(filler);
+
+    byte[][] innerZips = new byte[2][];
+    for (int v = 0; v < 2; v++) {
+      ByteArrayOutputStream innerSink = new ByteArrayOutputStream();
+      try (ZipArchiveOutputStream zos = new ZipArchiveOutputStream(innerSink)) {
+        BundleTest.put(zos, "001.png", coverBytes, true);
+        for (int p = 2; p <= 6; p++) {
+          BundleTest.put(zos, String.format(Locale.US, "%03d.jpg", p), filler, true);
+        }
+      }
+      innerZips[v] = innerSink.toByteArray();
+    }
+    ByteArrayOutputStream outerSink = new ByteArrayOutputStream();
+    try (ZipArchiveOutputStream outerZos = new ZipArchiveOutputStream(outerSink)) {
+      BundleTest.put(outerZos, "series 1권.zip", innerZips[0], true);
+      BundleTest.put(outerZos, "series 2권.zip", innerZips[1], true);
+    }
+    byte[] bundleBytes = outerSink.toByteArray();
+    String auth = WebDav.auth("pik", "pw");
+    java.util.concurrent.atomic.AtomicInteger gatewayHits =
+        new java.util.concurrent.atomic.AtomicInteger();
+    java.util.concurrent.atomic.AtomicInteger cdnHits =
+        new java.util.concurrent.atomic.AtomicInteger();
+    java.util.concurrent.atomic.AtomicLong cdnBytes =
+        new java.util.concurrent.atomic.AtomicLong();
+    MockWebServer s = new MockWebServer();
+    s.setDispatcher(
+        new Dispatcher() {
+          public MockResponse dispatch(RecordedRequest r) {
+            String path = r.getPath();
+            if (path.startsWith("/cdn/")) {
+              cdnHits.incrementAndGet();
+              String range = r.getHeader("Range");
+              Matcher m =
+                  Pattern.compile("bytes=([0-9]+)-([0-9]+)").matcher(range == null ? "" : range);
+              if (!m.matches()) return new MockResponse().setResponseCode(400);
+              long start = Long.parseLong(m.group(1));
+              long end = Math.min(bundleBytes.length - 1, Long.parseLong(m.group(2)));
+              cdnBytes.addAndGet(end - start + 1);
+              return new MockResponse()
+                  .setResponseCode(206)
+                  .setHeader("Content-Range", "bytes " + start + "-" + end + "/" + bundleBytes.length)
+                  .setBody(
+                      new Buffer()
+                          .write(Arrays.copyOfRange(bundleBytes, (int) start, (int) end + 1)));
+            }
+            if (!auth.equals(r.getHeader("Authorization")))
+              return new MockResponse().setResponseCode(401);
+            gatewayHits.incrementAndGet();
+            return new MockResponse().setResponseCode(302).setHeader("Location", "/cdn/bundle.zip");
+          }
+        });
+    s.start();
+    Context ctx = RuntimeEnvironment.getApplication();
+    String outerUrl = s.url("/dav/bundle.zip").toString();
+    WebDav.forgetDirect(outerUrl);
+    try {
+      // 1권 스캔: 바깥 크기를 넘기면 게이트웨이 1회 후 직링크 캐시에 저장되고, Slice 표지 1장만 prefetchRange로 읽는다.
+      try (Archive a1 =
+          Archive.openQuick(
+              ctx, Archive.nested(outerUrl, "series 1권.zip"), auth, bundleBytes.length)) {
+        assertEquals(6, a1.pages.size());
+        android.graphics.Bitmap b1 = a1.decodeCover(0, 320, 480);
+        assertNotNull(b1);
+        b1.recycle();
+      }
+      assertEquals(1, gatewayHits.get());
+      // 2권 스캔: knownSize=-1이어도 직링크 캐시(DIRECT_CACHE)를 재사용하므로 게이트웨이 왕복 0회!
+      try (Archive a2 =
+          Archive.openQuick(ctx, Archive.nested(outerUrl, "series 2권.zip"), auth, -1L)) {
+        assertEquals(6, a2.pages.size());
+        android.graphics.Bitmap b2 = a2.decodeCover(0, 320, 480);
+        assertNotNull(b2);
+        b2.recycle();
+      }
+      assertEquals("2nd nested volume should reuse cached CDN link", 1, gatewayHits.get());
+      assertTrue(
+          "nested cover scan should transfer far less than full bundle: "
+              + cdnBytes.get()
+              + " / "
+              + bundleBytes.length,
+          cdnBytes.get() < bundleBytes.length / 2);
+    } finally {
+      WebDav.forgetDirect(outerUrl);
+      s.shutdown();
+    }
+  }
 }

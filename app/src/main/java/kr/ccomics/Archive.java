@@ -227,17 +227,22 @@ final class Archive implements Closeable {
 
     public int read(ByteBuffer dst) throws IOException {
       if (pos >= length) return -1;
-      synchronized (base) {
-        int limit = dst.limit();
-        if (dst.remaining() > length - pos) dst.limit(dst.position() + (int) (length - pos));
-        try {
-          base.position(start + pos);
-          int n = base.read(dst);
-          if (n > 0) pos += n;
-          return n;
-        } finally {
-          dst.limit(limit);
+      int limit = dst.limit();
+      if (dst.remaining() > length - pos) dst.limit(dst.position() + (int) (length - pos));
+      try {
+        int n;
+        if (base instanceof FileChannel) {
+          n = ((FileChannel) base).read(dst, start + pos);
+        } else {
+          synchronized (base) {
+            base.position(start + pos);
+            n = base.read(dst);
+          }
         }
+        if (n > 0) pos += n;
+        return n;
+      } finally {
+        dst.limit(limit);
       }
     }
 
@@ -425,11 +430,13 @@ final class Archive implements Closeable {
     if (!outer.canReadEntryData(e)) throw new IOException("암호화 또는 지원하지 않는 ZIP 압축 방식입니다.");
     if (e.getMethod() == ZipArchiveEntry.STORED && e.getSize() > 0)
       return new Slice(channel, dataOffset(channel, e), e.getSize());
+    long left;
     synchronized (Archive.class) {
       clearSpools(ctx);
       long budget = 512L << 20;
       for (File active : activeSpools) budget -= active.length();
       if (e.getSize() > budget) throw new IOException("임시 저장 공간 한도 512MB를 초과했습니다.");
+      left = budget;
       File temp = File.createTempFile("pages-", ".zip", ctx.getCacheDir());
       activeSpools.add(temp);
       spooled[0] = temp;
@@ -437,7 +444,6 @@ final class Archive implements Closeable {
     try (InputStream in = outer.getInputStream(e);
         OutputStream out = new FileOutputStream(spooled[0])) {
       byte[] buf = new byte[65536];
-      long left = 512L << 20;
       int n;
       while ((n = in.read(buf)) != -1) {
         if ((left -= n) < 0) throw new IOException("임시 저장 공간 한도 512MB를 초과했습니다.");
@@ -592,8 +598,7 @@ final class Archive implements Closeable {
     if (address.startsWith("smb://")) channel = new RemoteChannel(new SmbFile(address, server));
     else if (WebDav.isUrl(address)) {
       if (quickScan) {
-        WebDav.QuickChannel q =
-            new WebDav.QuickChannel(address, httpAuth, split < 0 ? knownSize : -1L);
+        WebDav.QuickChannel q = new WebDav.QuickChannel(address, httpAuth, knownSize);
         quick = q;
         channel = q;
       } else {
@@ -671,8 +676,9 @@ final class Archive implements Closeable {
       pages.sort((a, b) -> Order.natural(a.getName(), b.getName()));
       if (pages.isEmpty()) throw new IOException("지원하는 이미지(JPEG, PNG, WebP, GIF)가 없습니다.");
       if (comicInfoEntry != null && zip.canReadEntryData(comicInfoEntry)) {
-        if (quick != null && outer == null) {
-          long s = comicInfoEntry.getLocalHeaderOffset();
+        if (quick != null && (outer == null || channel instanceof Slice)) {
+          long baseOff = channel instanceof Slice ? ((Slice) channel).start : 0L;
+          long s = baseOff + comicInfoEntry.getLocalHeaderOffset();
           long len = 30L + comicInfoEntry.getRawName().length + 512L + Math.max(0L, comicInfoEntry.getCompressedSize());
           try {
             quick.prefetchRange(s, s + len);
@@ -692,9 +698,9 @@ final class Archive implements Closeable {
       innerSpool = spooled[0];
     } catch (Exception e) {
       try {
-        if (zip != null) zip.close();
-        if (container != null) container.close();
-        channel.close();
+        closeQuietly(zip);
+        closeQuietly(container);
+        closeQuietly(channel);
       } finally {
         release(temp);
         release(spooled[0]);
@@ -862,8 +868,9 @@ final class Archive implements Closeable {
   /** 표지 스캔용: 다음 8페이지를 미리 받지 않고 해당 표지 1장 범위만 정확히 1회 읽어 디코딩한다. */
   Bitmap decodeCover(int i, int width, int height) throws IOException {
     ZipArchiveEntry e = pages.get(i);
-    if (quick != null && outer == null) {
-      long start = e.getLocalHeaderOffset();
+    if (quick != null && (outer == null || zipChannel instanceof Slice)) {
+      long baseOff = zipChannel instanceof Slice ? ((Slice) zipChannel).start : 0L;
+      long start = baseOff + e.getLocalHeaderOffset();
       long end = start + 30L + e.getRawName().length + 512L + Math.max(0L, e.getCompressedSize());
       quick.prefetchRange(start, end);
     }
@@ -873,30 +880,53 @@ final class Archive implements Closeable {
     // 16MB 이하 표지는 메모리에 1회만 읽어 중복 압축 해제를 없앤다.
     if (sz <= (16L << 20)) {
       if (quick == null) prefetch(i, 1);
-      byte[] raw = readEntryBytes(e, (int) sz);
+      EntryBytes raw = readEntryBytes(e, (int) sz);
       BitmapFactory.Options o = new BitmapFactory.Options();
       o.inJustDecodeBounds = true;
-      BitmapFactory.decodeByteArray(raw, 0, raw.length, o);
+      BitmapFactory.decodeByteArray(raw.data, 0, raw.length, o);
       if (o.outWidth < 1 || o.outHeight < 1) throw new IOException("손상되었거나 지원하지 않는 이미지입니다.");
       recordMeta(i, e, o.outWidth, o.outHeight, o.outMimeType);
       o.inSampleSize = computeSampleSize(o.outWidth, o.outHeight, width, height);
       o.inPreferredConfig = Bitmap.Config.RGB_565;
       o.inJustDecodeBounds = false;
-      Bitmap b = BitmapFactory.decodeByteArray(raw, 0, raw.length, o);
+      Bitmap b = BitmapFactory.decodeByteArray(raw.data, 0, raw.length, o);
       if (b == null) throw new IOException("이미지를 열 수 없습니다.");
       return b;
     }
     return decode(i, width, height, false);
   }
 
-  private byte[] readEntryBytes(ZipArchiveEntry e, int expectedSize) throws IOException {
-    ByteArrayOutputStream out = new ByteArrayOutputStream(Math.max(4096, expectedSize));
-    byte[] buf = new byte[32768];
+  private static final class EntryBytes {
+    final byte[] data;
+    final int length;
+
+    EntryBytes(byte[] data, int length) {
+      this.data = data;
+      this.length = length;
+    }
+  }
+
+  private EntryBytes readEntryBytes(ZipArchiveEntry e, int expectedSize) throws IOException {
+    int cap = Math.max(4096, expectedSize);
+    byte[] exact = new byte[cap];
+    int total = 0;
     try (InputStream in = limited(e)) {
+      while (total < exact.length) {
+        int n = in.read(exact, total, exact.length - total);
+        if (n < 0) return new EntryBytes(exact, total);
+        total += n;
+      }
+      int extra = in.read();
+      if (extra < 0) return new EntryBytes(exact, total);
+      ByteArrayOutputStream out = new ByteArrayOutputStream(cap + 16384);
+      out.write(exact, 0, total);
+      out.write(extra);
+      byte[] buf = new byte[32768];
       int n;
       while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+      byte[] merged = out.toByteArray();
+      return new EntryBytes(merged, merged.length);
     }
-    return out.toByteArray();
   }
 
   private static int computeSampleSize(int outWidth, int outHeight, int width, int height) {
@@ -912,9 +942,31 @@ final class Archive implements Closeable {
     prefetch(i, aheadPages ? 8 : 1);
     ZipArchiveEntry e = pages.get(i);
     if (!zip.canReadEntryData(e)) throw new IOException("암호화 또는 지원하지 않는 ZIP 압축 방식입니다.");
-    if (e.getSize() < 1 || e.getSize() > MAX_PAGE) throw new IOException("이미지 파일 크기를 읽을 수 없습니다.");
+    long sz = e.getSize();
+    if (sz < 1 || sz > MAX_PAGE) throw new IOException("이미지 파일 크기를 읽을 수 없습니다.");
     BitmapFactory.Options o = new BitmapFactory.Options();
     PageMeta known = pageMeta.get(i);
+    // 16MB 이하 일반 페이지는 ZIP에서 1회만 압축 해제해 bounds 확인과 디코딩을 연속 수행한다.
+    if (sz <= (16L << 20)) {
+      EntryBytes raw = readEntryBytes(e, (int) sz);
+      int outW, outH;
+      if (known != null && known.hasDimensions()) {
+        outW = known.width;
+        outH = known.height;
+      } else {
+        o.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(raw.data, 0, raw.length, o);
+        if (o.outWidth < 1 || o.outHeight < 1) throw new IOException("손상되었거나 지원하지 않는 이미지입니다.");
+        recordMeta(i, e, o.outWidth, o.outHeight, o.outMimeType);
+        outW = o.outWidth;
+        outH = o.outHeight;
+      }
+      o.inSampleSize = computeSampleSize(outW, outH, width, height);
+      o.inJustDecodeBounds = false;
+      Bitmap b = BitmapFactory.decodeByteArray(raw.data, 0, raw.length, o);
+      if (b == null) throw new IOException("이미지를 열 수 없습니다.");
+      return b;
+    }
     int outW, outH;
     if (known != null && known.hasDimensions()) {
       outW = known.width;
@@ -969,13 +1021,30 @@ final class Archive implements Closeable {
     };
   }
 
-  public void close() throws IOException {
+  private static void closeQuietly(Closeable c) {
+    if (c == null) return;
     try {
-      zip.close();
-      if (outer != null) outer.close();
-    } finally {
-      release(spool);
-      release(innerSpool);
+      c.close();
+    } catch (Exception ignored) {
     }
+  }
+
+  public void close() throws IOException {
+    IOException first = null;
+    try {
+      if (zip != null) zip.close();
+    } catch (IOException e) {
+      first = e;
+    } finally {
+      try {
+        if (outer != null) outer.close();
+      } catch (IOException e) {
+        if (first == null) first = e;
+      } finally {
+        release(spool);
+        release(innerSpool);
+      }
+    }
+    if (first != null) throw first;
   }
 }
