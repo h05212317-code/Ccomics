@@ -6,9 +6,10 @@
 <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
 <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
 <uses-permission android:name="android.permission.WAKE_LOCK"/>
-<application android:label="Ccomics" android:allowBackup="false" android:icon="@mipmap/launcher" android:theme="@style/AppTheme">
+<application android:label="Ccomics" android:allowBackup="false" android:icon="@mipmap/launcher" android:theme="@style/AppTheme" android:networkSecurityConfig="@xml/network_security_config">
 <provider android:name="androidx.core.content.FileProvider" android:authorities="kr.ccomics.updates" android:exported="false" android:grantUriPermissions="true"><meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/update_paths"/></provider>
 <service android:name=".DownloadService" android:exported="false" android:foregroundServiceType="dataSync"/>
 <activity android:name=".Main" android:exported="true" android:launchMode="singleTop" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode" android:resizeableActivity="true">
 <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+<intent-filter><action android:name="android.intent.action.VIEW"/><category android:name="android.intent.category.DEFAULT"/><category android:name="android.intent.category.BROWSABLE"/><data android:scheme="ccomics" android:host="pair"/></intent-filter>
 </activity></application></manifest>

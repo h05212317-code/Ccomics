@@ -2,7 +2,7 @@ plugins { id 'com.android.application' version '8.7.3' }
 android {
     namespace 'kr.ccomics'
     compileSdk 35
-    defaultConfig { applicationId 'kr.ccomics'; minSdk 28; targetSdk 35; versionCode 58; versionName '1.0.57' }
+    defaultConfig { applicationId 'kr.ccomics'; minSdk 28; targetSdk 35; versionCode 59; versionName '1.0.58' }
     compileOptions { sourceCompatibility JavaVersion.VERSION_1_8; targetCompatibility JavaVersion.VERSION_1_8 }
     testOptions {
         unitTests.includeAndroidResources = true
@@ -15,8 +15,10 @@ android {
 }
 dependencies {
     implementation 'androidx.swiperefreshlayout:swiperefreshlayout:1.1.0'
+    implementation 'androidx.recyclerview:recyclerview:1.3.2'
     implementation 'androidx.core:core:1.13.1'
     implementation 'org.apache.commons:commons-compress:1.26.2'
+    implementation 'org.tukaani:xz:1.9'
     implementation 'eu.agno3.jcifs:jcifs-ng:2.1.10'
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     implementation 'org.slf4j:slf4j-nop:1.7.36'

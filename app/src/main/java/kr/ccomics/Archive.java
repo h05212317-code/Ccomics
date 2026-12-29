@@ -27,6 +27,7 @@ final class Archive implements Closeable {
   final List<ZipArchiveEntry> pages = new ArrayList<>();
   final ConcurrentHashMap<Integer, PageMeta> pageMeta = new ConcurrentHashMap<>();
   final File spool;
+  PageSources.PageSource customSource;
 
   /** 페이지별 원본 이미지 메타데이터(파일명·포맷·용량·원본 해상도). */
   static final class PageMeta {
@@ -201,6 +202,13 @@ final class Archive implements Closeable {
 
   static boolean volumeFile(String name) {
     return name.toLowerCase(Locale.ROOT).matches("(?s).*\\.(cbz|zip)$");
+  }
+
+  static boolean isSupportedComicFile(String name, boolean extraFormats) {
+    if (name == null) return false;
+    String lower = name.toLowerCase(Locale.ROOT);
+    if (lower.matches("(?s).*\\.(cbz|zip)$")) return true;
+    return extraFormats && lower.matches("(?s).*\\.(pdf|7z|cb7)$");
   }
 
   /** 이미지가 거의 없고 권 ZIP을 담은 묶음 파일일 때 스캔 단계로 안쪽 목록을 알린다. */
@@ -505,18 +513,46 @@ final class Archive implements Closeable {
   File innerSpool;
   ComicInfo comicInfo;
 
-  /** ZIP 내부 ComicInfo.xml에서 추출한 작품 메타데이터 (Bomulseom ComicInfoParser 규칙). */
+  /** ZIP/7z 내부 ComicInfo.xml에서 추출한 확장 작품 메타데이터. */
   static final class ComicInfo {
     final String series, title, number;
+    final String writer, genre, summary, publisher, year, manga;
 
     ComicInfo(String series, String title, String number) {
+      this(series, title, number, "", "", "", "", "", "");
+    }
+
+    ComicInfo(
+        String series,
+        String title,
+        String number,
+        String writer,
+        String genre,
+        String summary,
+        String publisher,
+        String year,
+        String manga) {
       this.series = series == null ? "" : series.trim();
       this.title = title == null ? "" : title.trim();
       this.number = number == null ? "" : number.trim();
+      this.writer = writer == null ? "" : writer.trim();
+      this.genre = genre == null ? "" : genre.trim();
+      this.summary = summary == null ? "" : summary.trim();
+      this.publisher = publisher == null ? "" : publisher.trim();
+      this.year = year == null ? "" : year.trim();
+      this.manga = manga == null ? "" : manga.trim();
     }
 
     boolean hasData() {
-      return !series.isEmpty() || !title.isEmpty() || !number.isEmpty();
+      return !series.isEmpty()
+          || !title.isEmpty()
+          || !number.isEmpty()
+          || !writer.isEmpty()
+          || !genre.isEmpty()
+          || !summary.isEmpty()
+          || !publisher.isEmpty()
+          || !year.isEmpty()
+          || !manga.isEmpty();
     }
   }
 
@@ -526,33 +562,48 @@ final class Archive implements Closeable {
       parser.setFeature(org.xmlpull.v1.XmlPullParser.FEATURE_PROCESS_NAMESPACES, false);
       parser.setInput(in, "UTF-8");
       String series = "", title = "", number = "", volume = "";
+      String writer = "", genre = "", summary = "", publisher = "", year = "", manga = "";
       String tag = null;
+      StringBuilder textBuf = null;
       int event = parser.getEventType();
       while (event != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
         if (event == org.xmlpull.v1.XmlPullParser.START_TAG) {
           tag = parser.getName();
-        } else if (event == org.xmlpull.v1.XmlPullParser.TEXT && tag != null) {
-          String text = parser.getText();
-          if (text != null) {
-            text = text.trim();
+          textBuf = new StringBuilder();
+        } else if (event == org.xmlpull.v1.XmlPullParser.TEXT && textBuf != null) {
+          textBuf.append(parser.getText());
+        } else if (event == org.xmlpull.v1.XmlPullParser.END_TAG) {
+          if (tag != null && textBuf != null) {
+            String text = textBuf.toString().trim();
             if (!text.isEmpty()) {
               if ("Series".equalsIgnoreCase(tag) && series.isEmpty()) series = text;
               else if ("Title".equalsIgnoreCase(tag) && title.isEmpty()) title = text;
               else if ("Number".equalsIgnoreCase(tag) && number.isEmpty()) number = text;
               else if ("Volume".equalsIgnoreCase(tag) && volume.isEmpty()) volume = text;
+              else if ("Writer".equalsIgnoreCase(tag) && writer.isEmpty()) writer = text;
+              else if ("Genre".equalsIgnoreCase(tag) && genre.isEmpty()) genre = text;
+              else if ("Summary".equalsIgnoreCase(tag) && summary.isEmpty()) summary = text;
+              else if ("Publisher".equalsIgnoreCase(tag) && publisher.isEmpty()) publisher = text;
+              else if ("Year".equalsIgnoreCase(tag) && year.isEmpty()) year = text;
+              else if ("Manga".equalsIgnoreCase(tag) && manga.isEmpty()) manga = text;
             }
           }
-        } else if (event == org.xmlpull.v1.XmlPullParser.END_TAG) {
           tag = null;
+          textBuf = null;
         }
         event = parser.next();
       }
       String num = !number.isEmpty() ? number : volume;
-      ComicInfo info = new ComicInfo(series, title, num);
+      ComicInfo info =
+          new ComicInfo(series, title, num, writer, genre, summary, publisher, year, manga);
       return info.hasData() ? info : null;
     } catch (Exception ignored) {
       return null;
     }
+  }
+
+  static boolean isComicInfoEntryName(String entryName) {
+    return isComicInfoName(entryName);
   }
 
   private static boolean isComicInfoName(String entryName) {
@@ -589,9 +640,20 @@ final class Archive implements Closeable {
       long knownSize,
       boolean quickScan)
       throws Exception {
+    int split = address.indexOf(NESTED);
+    if (split < 0 && (PageSources.isPdf(address) || PageSources.isSevenZ(address))) {
+      PageSources.PageSource extra = PageSources.openExtra(ctx, address, server, httpAuth, knownSize);
+      if (extra != null) {
+        customSource = extra;
+        spool = null;
+        comicInfo = extra.comicInfo();
+        int n = extra.pageCount();
+        for (int i = 0; i < n; i++) pages.add(new ZipArchiveEntry(extra.pageName(i)));
+        return;
+      }
+    }
     SeekableByteChannel channel;
     File temp = null;
-    int split = address.indexOf(NESTED);
     String entry = split < 0 ? null : address.substring(split + 1);
     if (split >= 0) address = address.substring(0, split);
     boolean isLocalChannel = false;
@@ -778,7 +840,7 @@ final class Archive implements Closeable {
   }
 
   String name(int i) {
-    return pages.get(i).getName();
+    return customSource != null ? customSource.pageName(i) : pages.get(i).getName();
   }
 
   private PageMeta recordMeta(int i, ZipArchiveEntry entry, int width, int height, String mime) {
@@ -795,6 +857,7 @@ final class Archive implements Closeable {
 
   /** UI 스레드에서 즉시 읽을 수 있는 페이지 메타(원본 해상도 미확인 시 파일명·용량만 반환). */
   PageMeta cachedMeta(int i) {
+    if (customSource != null) return customSource.cachedMeta(i);
     if (i < 0 || i >= pages.size()) return new PageMeta("", "", 0L, 0, 0);
     PageMeta cached = pageMeta.get(i);
     if (cached != null) return cached;
@@ -809,6 +872,7 @@ final class Archive implements Closeable {
 
   /** 백그라운드 스레드에서 원본 이미지 해상도와 MIME만 헤더로 읽어 캐시한다. */
   PageMeta probeMeta(int i) throws IOException {
+    if (customSource != null) return customSource.probeMeta(i);
     if (i < 0 || i >= pages.size()) return new PageMeta("", "", 0L, 0, 0);
     PageMeta cached = pageMeta.get(i);
     if (cached != null && cached.hasDimensions()) return cached;
@@ -824,6 +888,7 @@ final class Archive implements Closeable {
   }
 
   boolean landscape(int page) throws IOException {
+    if (customSource != null) return customSource.landscape(page);
     PageMeta cached = pageMeta.get(page);
     if (cached != null && cached.hasDimensions()) return cached.width > cached.height;
     ZipArchiveEntry entry = pages.get(page);
@@ -840,6 +905,7 @@ final class Archive implements Closeable {
   }
 
   String fingerprint() throws Exception {
+    if (customSource != null) return customSource.fingerprint();
     java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
     for (ZipArchiveEntry e : pages) {
       digest.update(e.getName().getBytes("UTF-8"));
@@ -849,9 +915,20 @@ final class Archive implements Closeable {
     return android.util.Base64.encodeToString(digest.digest(), 2);
   }
 
+  /** 웹툰 초장축 타일링(BitmapRegionDecoder)용 원본 페이지 이미지 바이트를 돌려준다(최대 32MB). */
+  byte[] readRawPageBytes(int i) throws IOException {
+    if (customSource != null) return customSource.readRawPageBytes(i);
+    if (i < 0 || i >= pages.size()) return null;
+    ZipArchiveEntry e = pages.get(i);
+    long sz = e.getSize();
+    if (sz < 1 || sz > (32L << 20) || !zip.canReadEntryData(e)) return null;
+    EntryBytes raw = readEntryBytes(e, (int) sz);
+    return raw.length == raw.data.length ? raw.data : Arrays.copyOf(raw.data, raw.length);
+  }
+
   /** PC 원격 책: 이 페이지부터 읽는 순서대로 몇 장을 미리 받게 한다(ZIP 안 저장 순서와 무관). */
   void prefetch(int from, int count) {
-    if (remote == null || outer != null) return;
+    if (customSource != null || remote == null || outer != null) return;
     List<long[]> ranges = new ArrayList<>(count);
     for (int k = Math.max(0, from); k < Math.min(pages.size(), from + count); k++) {
       ZipArchiveEntry e = pages.get(k);
@@ -862,11 +939,18 @@ final class Archive implements Closeable {
   }
 
   Bitmap decode(int i, int width, int height) throws IOException {
+    if (customSource != null) return customSource.decode(i, width, height);
     return decode(i, width, height, true);
+  }
+
+  /** 뷰어 내 썸네일 그리드 점프용 경량 썸네일 디코딩. */
+  Bitmap decodeThumb(int i, int width, int height) throws IOException {
+    return decodeCover(i, width, height);
   }
 
   /** 표지 스캔용: 다음 8페이지를 미리 받지 않고 해당 표지 1장 범위만 정확히 1회 읽어 디코딩한다. */
   Bitmap decodeCover(int i, int width, int height) throws IOException {
+    if (customSource != null) return customSource.decodeCover(i, width, height);
     ZipArchiveEntry e = pages.get(i);
     if (quick != null && (outer == null || zipChannel instanceof Slice)) {
       long baseOff = zipChannel instanceof Slice ? ((Slice) zipChannel).start : 0L;
@@ -927,6 +1011,10 @@ final class Archive implements Closeable {
       byte[] merged = out.toByteArray();
       return new EntryBytes(merged, merged.length);
     }
+  }
+
+  static int computeSampleSizePublic(int outWidth, int outHeight, int width, int height) {
+    return computeSampleSize(outWidth, outHeight, width, height);
   }
 
   private static int computeSampleSize(int outWidth, int outHeight, int width, int height) {
@@ -1030,6 +1118,10 @@ final class Archive implements Closeable {
   }
 
   public void close() throws IOException {
+    if (customSource != null) {
+      customSource.close();
+      return;
+    }
     IOException first = null;
     try {
       if (zip != null) zip.close();

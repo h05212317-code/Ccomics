@@ -745,6 +745,7 @@ public final class DownloadService extends Service {
 
   /** 네트워크 연결/Wi-Fi 전환 시 호출되어 자동 일시정지 또는 자동 재개를 수행한다. */
   static void onNetworkStateChanged(Context ctx) {
+    WebDav.invalidateLanReachability();
     if (ctx == null) return;
     Context appCtx = ctx.getApplicationContext();
     List<RemoteBooks.Cancel> toPause = Collections.emptyList();

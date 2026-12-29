@@ -152,22 +152,39 @@ final class RemoteBooks {
     return split < 0 ? url : url.substring(0, split);
   }
 
+  static String cacheExtension(String url) {
+    String clean = outer(url);
+    int q = clean.indexOf('?');
+    if (q >= 0) clean = clean.substring(0, q);
+    String lower = clean.toLowerCase(Locale.ROOT);
+    if (lower.endsWith(".pdf")) return ".pdf";
+    if (lower.endsWith(".cb7")) return ".cb7";
+    if (lower.endsWith(".7z")) return ".7z";
+    return ".zip";
+  }
+
+  static boolean isCompleteCacheName(String name) {
+    if (name == null) return false;
+    return name.endsWith(".zip")
+        || name.endsWith(".pdf")
+        || name.endsWith(".7z")
+        || name.endsWith(".cb7");
+  }
+
   static String fileName(String url) {
     String key = outer(url);
     String cached = NAME_CACHE.get(key);
     if (cached != null) return cached;
     try {
       byte[] h = MessageDigest.getInstance("SHA-1").digest(key.getBytes("UTF-8"));
-      char[] chars = new char[28];
+      String ext = cacheExtension(key);
+      char[] chars = new char[24 + ext.length()];
       for (int i = 0; i < 12; i++) {
         int v = h[i] & 0xff;
         chars[i * 2] = HEX[v >>> 4];
         chars[i * 2 + 1] = HEX[v & 0x0f];
       }
-      chars[24] = '.';
-      chars[25] = 'z';
-      chars[26] = 'i';
-      chars[27] = 'p';
+      for (int i = 0; i < ext.length(); i++) chars[24 + i] = ext.charAt(i);
       String result = new String(chars);
       if (NAME_CACHE.size() > 8192) NAME_CACHE.clear();
       NAME_CACHE.put(key, result);
@@ -193,7 +210,7 @@ final class RemoteBooks {
     String[] list = d.list();
     if (list == null || list.length == 0) return Collections.emptySet();
     Set<String> names = new HashSet<>(list.length * 2);
-    for (String n : list) if (n.endsWith(".zip")) names.add(n);
+    for (String n : list) if (isCompleteCacheName(n)) names.add(n);
     return names;
   }
 
@@ -226,11 +243,11 @@ final class RemoteBooks {
 
   static String baseName(String rawName) {
     if (rawName == null) return "";
-    if (rawName.endsWith(".zip.pieces.tmp"))
+    if (rawName.endsWith(".pieces.tmp"))
       return rawName.substring(0, rawName.length() - ".pieces.tmp".length());
-    if (rawName.endsWith(".zip.pieces"))
+    if (rawName.endsWith(".pieces"))
       return rawName.substring(0, rawName.length() - ".pieces".length());
-    if (rawName.endsWith(".zip.part"))
+    if (rawName.endsWith(".part"))
       return rawName.substring(0, rawName.length() - ".part".length());
     return rawName;
   }
@@ -252,7 +269,7 @@ final class RemoteBooks {
     if (files != null)
       for (File f : files) {
         bytes += f.length();
-        if (f.getName().endsWith(".zip")) count++;
+        if (isCompleteCacheName(f.getName())) count++;
       }
     return new long[] {count, bytes};
   }
@@ -276,7 +293,7 @@ final class RemoteBooks {
         bytes += f.length();
         modified = Math.max(modified, f.lastModified());
         String n = f.getName();
-        if (n.equals(base) && n.endsWith(".zip")) zipFile = f;
+        if (n.equals(base) && isCompleteCacheName(n)) zipFile = f;
         else if (n.equals(base + ".part")) partFile = f;
         else if (n.equals(base + ".pieces")) piecesFile = f;
       }
@@ -473,7 +490,7 @@ final class RemoteBooks {
       String n = f.getName();
       String base = baseName(n);
       bytes.merge(base, f.length(), Long::sum);
-      if (n.equals(base) && n.endsWith(".zip")) complete.add(base);
+      if (n.equals(base) && isCompleteCacheName(n)) complete.add(base);
       else if (n.equals(base + ".part")) parts.put(base, f);
       else if (n.equals(base + ".pieces")) pieces.put(base, f);
     }
@@ -677,11 +694,13 @@ final class RemoteBooks {
       return new ProbeResult(
           cached.size, cached.directUrl, cached.needsAuth, cached.etag, cached.lastMod);
     }
+    String wireUrl = WebDav.resolveTransportUrl(url, auth);
+    boolean usedLan = !wireUrl.equals(url);
     boolean pikpak = WebDav.isPikPak(url);
     IOException last = null;
     for (int attempt = 0; attempt < ATTEMPTS; attempt++) {
       if (isCancelled(cancel, progress)) throw new CancelledException();
-      Request.Builder rb = request(url, auth).header("Range", "bytes=0-0");
+      Request.Builder rb = request(wireUrl, auth).header("Range", "bytes=0-0");
       if (attempt > 0) rb.header("Connection", "close");
       Call call = CLIENT.newCall(rb.build());
       cancel.track(call);
@@ -692,7 +711,7 @@ final class RemoteBooks {
           continue;
         }
         String resolved = res.request().url().toString();
-        boolean keepAuth = sameHost(url, resolved);
+        boolean keepAuth = sameHost(wireUrl, resolved);
         String etag = res.header("ETag", "");
         String lastMod = res.header("Last-Modified", "");
         if (res.code() == 206) {
@@ -708,19 +727,25 @@ final class RemoteBooks {
             } catch (IOException ignored) {
             }
           }
-          WebDav.rememberDirect(url, resolved, keepAuth, etag, lastMod, total);
+          if (!usedLan) WebDav.rememberDirect(url, resolved, keepAuth, etag, lastMod, total);
           return new ProbeResult(total, resolved, keepAuth, etag, lastMod);
         }
         if (res.code() == 200) {
           long cl = res.body() != null ? res.body().contentLength() : -1;
           if (cl > 0) {
-            WebDav.rememberDirect(url, resolved, keepAuth, etag, lastMod, cl);
+            if (!usedLan) WebDav.rememberDirect(url, resolved, keepAuth, etag, lastMod, cl);
             return new ProbeResult(cl, resolved, keepAuth, etag, lastMod);
           }
         }
         throw WebDav.fail(res.code() == 200 ? 416 : res.code(), url);
       } catch (IOException e) {
         if (isCancelled(cancel, progress)) throw new CancelledException();
+        if (usedLan) {
+          WebDav.invalidateLanReachability();
+          usedLan = false;
+          wireUrl = url;
+          continue;
+        }
         last = wrapIoError(e, pikpak);
         if (fatal(last)) throw last;
         pause(attempt, cancel, progress);
@@ -757,6 +782,22 @@ final class RemoteBooks {
       }
       targetRef.set(fresh);
       return fresh;
+    }
+  }
+
+  private static void verifyFileMagic(File file, byte[] magic, String label) throws IOException {
+    if (file == null || !file.isFile() || file.length() < magic.length) {
+      throw new IOException(label + " 파일이 비어 있거나 손상되었습니다.");
+    }
+    byte[] head = new byte[magic.length];
+    try (FileInputStream fis = new FileInputStream(file)) {
+      int got = fis.read(head);
+      if (got < magic.length) throw new IOException(label + " 헤더를 읽지 못했습니다.");
+    }
+    for (int i = 0; i < magic.length; i++) {
+      if (head[i] != magic[i]) {
+        throw new IOException("올바른 " + label + " 파일 형식이 아닙니다.");
+      }
     }
   }
 
@@ -1132,16 +1173,24 @@ final class RemoteBooks {
         }
         if (done.cardinality() < pieces)
           throw new Incomplete("일부 조각을 받지 못했습니다.", received.get(), total);
-        // ZIP 목차 무결성을 항상 확인해 손상본·비-ZIP(HTML 등)·혼합본이 보관함에 남지 않게 차단한다.
-        if (Archive.volumeFile(url) && !testAllowNonZipForTest) {
+        // 내려받은 파일 포맷 무결성을 확인해 손상본·비정상 HTML 응답이 보관함에 남지 않게 차단한다.
+        if (!testAllowNonZipForTest) {
+          String ext = cacheExtension(url);
           try {
-            Archive.verifyZipFile(part);
-          } catch (IOException badZip) {
+            if (".zip".equals(ext) && Archive.volumeFile(url)) {
+              Archive.verifyZipFile(part);
+            } else if (".pdf".equals(ext)) {
+              verifyFileMagic(part, new byte[] {'%', 'P', 'D', 'F', '-'}, "PDF");
+            } else if (".7z".equals(ext) || ".cb7".equals(ext)) {
+              verifyFileMagic(
+                  part, new byte[] {'7', 'z', (byte) 0xBC, (byte) 0xAF, 0x27, 0x1C}, "7z");
+            }
+          } catch (IOException badFile) {
             part.delete();
             map.delete();
             WebDav.forgetDirect(url);
             if (restart == 0) continue;
-            throw new IOException("내려받은 ZIP 파일이 손상되었습니다 (" + Library.reason(badZip) + ")");
+            throw new IOException("내려받은 파일이 손상되었습니다 (" + Library.reason(badFile) + ")");
           }
         }
         if (!part.renameTo(out)) {

@@ -35,6 +35,8 @@ final class Reader extends View {
   }
 
   final java.util.concurrent.atomic.AtomicLong taskSeq = new java.util.concurrent.atomic.AtomicLong();
+  final java.util.concurrent.atomic.AtomicInteger loadGeneration =
+      new java.util.concurrent.atomic.AtomicInteger(1);
   final ThreadPoolExecutor io =
       new ThreadPoolExecutor(
           2,
@@ -55,6 +57,7 @@ final class Reader extends View {
     } catch (RejectedExecutionException ignored) {
     }
   }
+  final WebtoonTileCache webtoonTiles = new WebtoonTileCache();
   final LruCache<Integer, Bitmap> images =
       new LruCache<Integer, Bitmap>(
           (int) Math.min(72L << 20, Runtime.getRuntime().maxMemory() / 4)) {
@@ -84,7 +87,7 @@ final class Reader extends View {
   final GestureDetector immediateTaps, centerDoubleTaps;
   GestureDetector activeTaps;
   boolean doubleZoom, pinchZoom, tapTurn, swipeTurn, longPressVolume = true, brightnessGesture;
-  boolean autoCropMargin, splitWidePages, imageFilterEnabled;
+  boolean autoCropMargin, splitWidePages, imageFilterEnabled, webtoonTilingEnabled;
   int imageFilterMode, imageFilterStrength = 1;
   ColorMatrixColorFilter pageColorFilter;
   static final float TAP_MIN_EDGE = 0.05f;
@@ -705,13 +708,19 @@ final class Reader extends View {
   void readSettings() {
     readGestures();
     mode = host.prefs.getInt("mode", 0);
-    rtl = host.prefs.getBoolean(directionKey(), host.prefs.getBoolean("rtl", true));
+    boolean defaultRtl = host.prefs.getBoolean("rtl", true);
+    if (!host.prefs.contains(directionKey()) && Library.isComicInfoExtendedEnabled(host)) {
+      if ("YesAndRightToLeft".equalsIgnoreCase(book.manga)) defaultRtl = true;
+      else if ("No".equalsIgnoreCase(book.manga)) defaultRtl = false;
+    }
+    rtl = host.prefs.getBoolean(directionKey(), defaultRtl);
     solo = host.prefs.getBoolean(firstPageKey(), false);
     effect = host.prefs.getInt("effect", 0);
     fit = host.prefs.getInt("fit", 0);
     paper = new int[] {0xff161817, 0xfff5f3eb, 0xffffffff}[host.prefs.getInt("paper", 0)];
     autoCropMargin = host.prefs.getBoolean("autoCropMargin", false);
     splitWidePages = host.prefs.getBoolean("splitWidePages", false);
+    webtoonTilingEnabled = host.prefs.getBoolean(WebtoonTileCache.PREF_WEBTOON_TILING, false);
     imageFilterEnabled = host.prefs.getBoolean("imageFilterEnabled", false);
     imageFilterMode = Math.max(0, Math.min(2, host.prefs.getInt("imageFilterMode", 0)));
     imageFilterStrength = Math.max(0, Math.min(2, host.prefs.getInt("imageFilterStrength", 1)));
@@ -742,7 +751,11 @@ final class Reader extends View {
     splitStep = 0;
     targetSplitStep = 0;
     if (mode == 3) window.clear();
-    else images.evictAll();
+    else {
+      images.evictAll();
+      webtoonTiles.clear();
+    }
+    if (!webtoonTilingEnabled) webtoonTiles.clear();
     if (!autoCropMargin) cropRects.clear();
     else computeCropsForVisibleAsync();
     if (effect != 0 && tapEffect != 0) {
@@ -790,6 +803,7 @@ final class Reader extends View {
 
   void seek(int p) {
     cancelTurn();
+    loadGeneration.incrementAndGet();
     page = Math.max(0, Math.min(count() - 1, p));
     splitStep = 0;
     targetSplitStep = 0;
@@ -875,16 +889,40 @@ final class Reader extends View {
     if (i < 0
         || i >= count()
         || closed
-        || (mode == 3 ? images.get(i) != null : window.has(i))
+        || (mode == 3
+            ? (images.get(i) != null || (webtoonTilingEnabled && webtoonTiles.hasPage(i)))
+            : window.has(i))
         || errors.containsKey(i)
         || !loading.add(i)) return;
     final int w = Math.max(1000, getWidth()), h = Math.max(1400, getHeight());
     final boolean wantCrop = autoCropMargin;
+    final boolean tryTile = mode == 3 && webtoonTilingEnabled;
+    final int gen = loadGeneration.get();
     submitIo(
         priority,
         () -> {
           if (closed) return;
+          if (gen != loadGeneration.get() && Math.abs(i - page) > 3) {
+            post(() -> loading.remove(i));
+            return;
+          }
           try {
+            if (tryTile) {
+              Archive.PageMeta meta = archive.probeMeta(i);
+              if (meta.hasDimensions() && WebtoonTileCache.shouldTile(meta.width, meta.height)) {
+                byte[] raw = archive.readRawPageBytes(i);
+                WebtoonTileCache.TiledPage tp = webtoonTiles.openPage(i, raw);
+                if (tp != null) {
+                  post(
+                      () -> {
+                        loading.remove(i);
+                        if (closed) return;
+                        invalidate();
+                      });
+                  return;
+                }
+              }
+            }
             Bitmap b = archive.decode(i, w, h);
             Rect crop = wantCrop ? detectContentBounds(b) : null;
             post(() -> pageDecoded(i, b, crop));
@@ -900,6 +938,39 @@ final class Reader extends View {
                 });
           }
         });
+  }
+
+  private void requestWebtoonTile(WebtoonTileCache.TiledPage tp, int tileIdx, int priority) {
+    if (closed || tp == null || tileIdx < 0 || tileIdx >= tp.tileCount) return;
+    if (webtoonTiles.getTile(tp.page, tileIdx) != null) return;
+    if (!webtoonTiles.markTileLoading(tp.page, tileIdx)) return;
+    final int viewW = Math.max(720, getWidth());
+    final int gen = loadGeneration.get();
+    submitIo(
+        priority,
+        () -> {
+          if (closed || (gen != loadGeneration.get() && Math.abs(tp.page - page) > 2)) {
+            webtoonTiles.clearTileLoading(tp.page, tileIdx);
+            return;
+          }
+          Bitmap tile = tp.decodeTile(tileIdx, viewW);
+          webtoonTiles.putTile(tp.page, tileIdx, tile);
+          if (tile != null) post(this::invalidate);
+        });
+  }
+
+  void trimMemory(int level) {
+    if (closed) return;
+    if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+      images.evictAll();
+      webtoonTiles.trimTo(0);
+      front = null;
+      back = null;
+      leavesReady = false;
+    } else if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+      images.trimToSize(images.maxSize() / 2);
+      webtoonTiles.trimTo(8 << 20);
+    }
   }
 
   void pageDecoded(int i, Bitmap b) {
@@ -1251,12 +1322,20 @@ final class Reader extends View {
   int lastFling;
 
   float itemHeight(int i) {
+    if (webtoonTilingEnabled) {
+      WebtoonTileCache.TiledPage tp = webtoonTiles.getPage(i);
+      if (tp != null) return Math.max(1, getWidth() * tp.rawHeight / (float) tp.rawWidth);
+    }
     Bitmap b = images.get(i);
-    if (b == null) return getWidth() * 1.45f;
-    Rect src = computeDrawSrcRect(i, b, -1, srcRect);
-    int srcW = src != null ? src.width() : b.getWidth();
-    int srcH = src != null ? src.height() : b.getHeight();
-    return Math.max(1, getWidth() * srcH / (float) srcW);
+    if (b != null) {
+      Rect src = computeDrawSrcRect(i, b, -1, srcRect);
+      int srcW = src != null ? src.width() : b.getWidth();
+      int srcH = src != null ? src.height() : b.getHeight();
+      return Math.max(1, getWidth() * srcH / (float) srcW);
+    }
+    Archive.PageMeta meta = archive.cachedMeta(i);
+    if (meta.hasDimensions()) return Math.max(1, getWidth() * meta.height / (float) meta.width);
+    return getWidth() * 1.45f;
   }
 
   void advanceScroll(float dy) {
@@ -1289,8 +1368,32 @@ final class Reader extends View {
     int msgColor = bgPaper == 0xff161817 || bgPaper == 0xff121212 ? 0xffc4c7c4 : 0xff4c524c;
     for (int i = page; i < count() && top < getHeight(); i++) {
       request(i, 0);
-      Bitmap b = images.get(i);
       float h = itemHeight(i);
+      WebtoonTileCache.TiledPage tp = webtoonTilingEnabled ? webtoonTiles.getPage(i) : null;
+      if (tp != null) {
+        float scale = getWidth() / (float) tp.rawWidth;
+        float visibleTopSrc = Math.max(0f, (-top) / scale);
+        float visibleBottomSrc = Math.min(tp.rawHeight, (getHeight() - top) / scale);
+        int firstTile = Math.max(0, (int) (visibleTopSrc / tp.tileHeight));
+        int lastTile = Math.min(tp.tileCount - 1, (int) (visibleBottomSrc / tp.tileHeight));
+        for (int t = firstTile; t <= lastTile; t++) {
+          Bitmap tileBmp = webtoonTiles.getTile(i, t);
+          float dstTop = top + tp.tileTop(t) * scale;
+          float dstBot = top + tp.tileBottom(t) * scale;
+          if (tileBmp != null) {
+            pagePaint.setColor(-1);
+            drawRect.set(0, dstTop, getWidth(), dstBot);
+            c.drawBitmap(tileBmp, null, drawRect, pagePaint);
+          } else {
+            requestWebtoonTile(tp, t, 0);
+          }
+        }
+        if (lastTile + 1 < tp.tileCount) requestWebtoonTile(tp, lastTile + 1, 1);
+        if (firstTile - 1 >= 0) requestWebtoonTile(tp, firstTile - 1, 1);
+        top += h;
+        continue;
+      }
+      Bitmap b = images.get(i);
       if (b != null) {
         Rect src = computeDrawSrcRect(i, b, -1, srcRect);
         pagePaint.setColor(-1);
@@ -1641,6 +1744,8 @@ final class Reader extends View {
     closer.setDaemon(true);
     closer.start();
     images.evictAll();
+    webtoonTiles.clear();
+    cropRects.clear();
     window.clear();
     front = null;
     back = null;

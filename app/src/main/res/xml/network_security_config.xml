@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+  <!-- PC 서버 LAN 직결(192.168.x.x / 10.x.x.x / 100.x.x.x)을 위해 로컬 HTTP 전송을 허용하며, 외부 주소는 Java 계층에서 HTTPS만 허용한다. -->
+  <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

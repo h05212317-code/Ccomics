@@ -93,6 +93,8 @@ public final class Main extends Activity {
   boolean gridVolumes;
   ListView shelfList;
   StarSectionAdapter sectionAdapter;
+  ShelfRecyclerController shelfRecycler;
+  ReaderThumbGrid thumbGrid;
   Drawable cloudIconProto, cachedCloudIconProto;
   int cloudIconThemeHash;
   final Set<Long> retriedCorruptBooks = ConcurrentHashMap.newKeySet();
@@ -156,6 +158,7 @@ public final class Main extends Activity {
     final String displayTitle;
     final String displayTitleLower;
     final String searchBlob;
+    final String comicSearchBlob;
     final String subtitleWithStar;
     final String subtitleNoStar;
     final int rating;
@@ -183,6 +186,7 @@ public final class Main extends Activity {
       boolean allExt = !books.isEmpty(), allCached = !books.isEmpty(), anyCached = false;
       Set<String> sh = null;
       StringBuilder blob = new StringBuilder();
+      StringBuilder comicBlob = new StringBuilder();
       for (int i = 0; i < books.size(); i++) {
         Library.Book b = books.get(i);
         if (b.rep) foundRep = b;
@@ -210,6 +214,9 @@ public final class Main extends Activity {
           if (!b.series.isEmpty()) blob.append(b.series).append('\n');
           if (!b.title.isEmpty()) blob.append(b.title).append('\n');
           if (!b.comicSeries.isEmpty()) blob.append(b.comicSeries).append('\n');
+          if (!b.writer.isEmpty()) comicBlob.append(b.writer).append('\n');
+          if (!b.genre.isEmpty()) comicBlob.append(b.genre).append('\n');
+          if (!b.publisher.isEmpty()) comicBlob.append(b.publisher).append('\n');
         }
       }
       this.rep = foundRep;
@@ -217,6 +224,7 @@ public final class Main extends Activity {
       this.displayTitleLower = this.displayTitle.toLowerCase(Locale.ROOT);
       blob.append(this.displayTitle);
       this.searchBlob = blob.toString().toLowerCase(Locale.ROOT);
+      this.comicSearchBlob = comicBlob.toString().toLowerCase(Locale.ROOT);
       this.rating = Math.max(0, Math.min(5, maxRating));
       this.customOrder = maxCustom;
       this.maxOpened = opened;
@@ -236,6 +244,11 @@ public final class Main extends Activity {
     }
 
     boolean matches(String shelfFilter, int tabFilter, String qLower) {
+      return matches(shelfFilter, tabFilter, qLower, false);
+    }
+
+    boolean matches(
+        String shelfFilter, int tabFilter, String qLower, boolean includeComicMetadata) {
       if (!shelfFilter.isEmpty() && !shelves.contains(shelfFilter)) return false;
       if (tabFilter == 1 && !hasReading) return false;
       if (tabFilter == 2 && !hasDone) return false;
@@ -243,11 +256,16 @@ public final class Main extends Activity {
       if (tabFilter == 4 && !isUnread) return false;
       if (qLower.isEmpty()) return true;
       if (displayTitleLower.contains(qLower) || searchBlob.contains(qLower)) return true;
+      if (includeComicMetadata && comicSearchBlob.contains(qLower)) return true;
       for (int i = 0; i < books.size(); i++) {
         Library.Book b = books.get(i);
         if (b.title.toLowerCase(Locale.ROOT).contains(qLower)
             || b.series.toLowerCase(Locale.ROOT).contains(qLower)
             || b.comicSeries.toLowerCase(Locale.ROOT).contains(qLower)) return true;
+        if (includeComicMetadata
+            && (b.writer.toLowerCase(Locale.ROOT).contains(qLower)
+                || b.genre.toLowerCase(Locale.ROOT).contains(qLower)
+                || b.publisher.toLowerCase(Locale.ROOT).contains(qLower))) return true;
       }
       return false;
     }
@@ -287,6 +305,7 @@ public final class Main extends Activity {
     db = new Library(getApplicationContext());
     prefs = getSharedPreferences("options", 0);
     ensureSortDefaults();
+    WebDav.syncLanSettings(this, db);
     updates = new AppUpdates(this);
     if (state != null) {
       selected = state.getString("selected", "");
@@ -320,6 +339,30 @@ public final class Main extends Activity {
     if (state != null && state.getLong("reading") > 0) {
       Library.Book b = db.get(state.getLong("reading"));
       if (b != null) open(b);
+    }
+    if (state == null && getIntent() != null && getIntent().getData() != null) {
+      final Uri pairData = getIntent().getData();
+      handler.post(() -> SourceConnectorUi.handlePairingIntentUri(this, pairData));
+    }
+  }
+
+  @Override
+  protected void onNewIntent(Intent intent) {
+    super.onNewIntent(intent);
+    setIntent(intent);
+    if (intent != null && intent.getData() != null) {
+      SourceConnectorUi.handlePairingIntentUri(this, intent.getData());
+    }
+  }
+
+  @Override
+  public void onTrimMemory(int level) {
+    super.onTrimMemory(level);
+    if (reader != null) reader.trimMemory(level);
+    if (level >= TRIM_MEMORY_UI_HIDDEN) {
+      coverCache.evictAll();
+    } else if (level >= TRIM_MEMORY_RUNNING_LOW) {
+      coverCache.trimToSize(Math.max(4 << 20, coverCache.maxSize() / 2));
     }
   }
 
@@ -812,454 +855,7 @@ public final class Main extends Activity {
 
   /** 받아 둔 PC 원격 책(오프라인 저장본)을 작품·권별로 확인하고 개별·시리즈·완독·전체 삭제한다. */
   void remoteStorage() {
-    AlertDialog.Builder builder = dialog();
-    LinearLayout rootBox = col();
-    pad(rootBox, 18, 8);
-
-    TextView summaryView = label("", 14, ink, true);
-    rootBox.addView(summaryView);
-
-    TextView captionView =
-        label("PC가 꺼져 있거나 PikPak이 일반 상태여도 바로 열립니다. 지워도 원본은 유지됩니다.", 12, muted, false);
-    captionView.setPadding(0, dp(3), 0, dp(10));
-    rootBox.addView(captionView);
-
-    HorizontalScrollView chipScroll = new HorizontalScrollView(builder.getContext());
-    chipScroll.setHorizontalScrollBarEnabled(false);
-    LinearLayout chipRow = row();
-    chipScroll.addView(chipRow);
-    LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(-1, -2);
-    chipLp.bottomMargin = dp(8);
-    rootBox.addView(chipScroll, chipLp);
-
-    View topDivider = new View(this);
-    topDivider.setBackgroundColor(surface);
-    rootBox.addView(topDivider, new LinearLayout.LayoutParams(-1, dp(1)));
-
-    ScrollView scroll = new ScrollView(builder.getContext());
-    LinearLayout listBox = col();
-    scroll.addView(listBox);
-    LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(-1, -2, 1);
-    rootBox.addView(scroll, scrollLp);
-
-    final int[] sortMode = {CACHE_SORT_SIZE};
-    final Set<String> expanded = new HashSet<>();
-    final Set<String> checked = new LinkedHashSet<>();
-    final List<RemoteCacheGroup> currentGroups = new ArrayList<>();
-    final AlertDialog[] holder = new AlertDialog[1];
-    final int danger = dark ? 0xffff7b7b : 0xffc62828;
-
-    Runnable[] rebuildRef = new Runnable[1];
-    Runnable[] renderOnlyRef = new Runnable[1];
-    final int[] loadGen = {0};
-    Runnable updateButtons =
-        () -> {
-          AlertDialog dlg = holder[0];
-          if (dlg == null) return;
-          Button pos = dlg.getButton(DialogInterface.BUTTON_POSITIVE);
-          if (pos == null) return;
-          if (currentGroups.isEmpty()) {
-            pos.setVisibility(View.GONE);
-            return;
-          }
-          pos.setVisibility(View.VISIBLE);
-          if (checked.isEmpty()) {
-            pos.setText("모두 지우기");
-            pos.setTextColor(danger);
-          } else {
-            long selBytes = 0;
-            for (RemoteCacheGroup g : currentGroups)
-              for (RemoteCacheEntry e : g.items)
-                if (checked.contains(e.item.fileName)) selBytes += e.item.bytes;
-            pos.setText("선택 삭제 (" + checked.size() + " · " + RemoteBooks.formatSize(selBytes) + ")");
-            pos.setTextColor(danger);
-          }
-        };
-
-    java.util.function.BiFunction<String, Boolean, TextView> makeChip =
-        (text, highlight) -> {
-          TextView chip = label(text, 12, highlight ? accent : ink, true);
-          pad(chip, 11, 7);
-          chip.setBackground(shape(surface, 16));
-          LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-          lp.rightMargin = dp(8);
-          chip.setLayoutParams(lp);
-          return chip;
-        };
-
-    java.util.function.Consumer<RemoteCacheEntry> confirmDeleteEntry =
-        entry ->
-            dialog()
-                .setTitle("보관함에서 삭제")
-                .setMessage(
-                    entry.fullTitle
-                        + " ("
-                        + RemoteBooks.formatSize(entry.item.bytes)
-                        + ")을 휴대폰 보관함에서 지웁니다.\n다시 읽으려면 원격 폴더에서 다시 받아야 합니다.")
-                .setPositiveButton(
-                    "삭제",
-                    (d, w) -> {
-                      checked.remove(entry.item.fileName);
-                      deleteRemoteCacheFiles(Collections.singletonList(entry.item.fileName));
-                      toast("보관함에서 삭제했습니다.");
-                      rebuildRef[0].run();
-                    })
-                .setNegativeButton("취소", null)
-                .show();
-
-    java.util.function.Consumer<RemoteCacheGroup> confirmDeleteGroup =
-        group ->
-            dialog()
-                .setTitle("작품 캐시 비우기")
-                .setMessage(
-                    "\""
-                        + group.title
-                        + "\" 보관함 "
-                        + group.items.size()
-                        + "개 ("
-                        + RemoteBooks.formatSize(group.totalBytes)
-                        + ")을 휴대폰에서 지웁니다.")
-                .setPositiveButton(
-                    "비우기",
-                    (d, w) -> {
-                      List<String> files = new ArrayList<>(group.items.size());
-                      for (RemoteCacheEntry e : group.items) {
-                        files.add(e.item.fileName);
-                        checked.remove(e.item.fileName);
-                      }
-                      deleteRemoteCacheFiles(files);
-                      toast("\"" + group.title + "\" 보관함을 비웠습니다.");
-                      rebuildRef[0].run();
-                    })
-                .setNegativeButton("취소", null)
-                .show();
-
-    renderOnlyRef[0] =
-        () -> {
-          sortRemoteCacheGroups(currentGroups, sortMode[0]);
-
-          Set<String> validFiles = new HashSet<>();
-          int completeCount = 0, partialCount = 0;
-          long totalBytes = 0;
-          List<String> doneFiles = new ArrayList<>();
-          long doneBytes = 0;
-          List<String> partialFiles = new ArrayList<>();
-          long partialBytes = 0;
-          for (RemoteCacheGroup g : currentGroups) {
-            totalBytes += g.totalBytes;
-            completeCount += g.completeCount;
-            partialCount += g.partialCount;
-            for (RemoteCacheEntry e : g.items) {
-              validFiles.add(e.item.fileName);
-              if (e.allDone) {
-                doneFiles.add(e.item.fileName);
-                doneBytes += e.item.bytes;
-              }
-              if (!e.item.complete) {
-                partialFiles.add(e.item.fileName);
-                partialBytes += e.item.bytes;
-              }
-            }
-          }
-          checked.retainAll(validFiles);
-
-          if (currentGroups.isEmpty()) {
-            summaryView.setText("받아 둔 책이 없습니다.");
-            chipScroll.setVisibility(View.GONE);
-          } else {
-            StringBuilder sum = new StringBuilder();
-            if (completeCount > 0) sum.append("받아 둔 책 ").append(completeCount).append("권");
-            if (partialCount > 0) {
-              if (sum.length() > 0) sum.append("  ·  ");
-              sum.append("미완료 ").append(partialCount).append("건");
-            }
-            sum.append("  ·  ").append(RemoteBooks.formatSize(totalBytes));
-            summaryView.setText(sum.toString());
-            chipScroll.setVisibility(View.VISIBLE);
-          }
-
-          chipRow.removeAllViews();
-          if (!currentGroups.isEmpty()) {
-            TextView sortChip =
-                makeChip.apply("정렬: " + CACHE_SORT_NAMES[sortMode[0]] + " ▾", false);
-            sortChip.setOnClickListener(
-                v -> {
-                  sortMode[0] = (sortMode[0] + 1) % CACHE_SORT_NAMES.length;
-                  renderOnlyRef[0].run();
-                });
-            chipRow.addView(sortChip);
-
-            if (!doneFiles.isEmpty()) {
-              long fDoneBytes = doneBytes;
-              TextView doneChip =
-                  makeChip.apply(
-                      "완독 비우기 (" + doneFiles.size() + " · " + RemoteBooks.formatSize(fDoneBytes) + ")",
-                      true);
-              doneChip.setOnClickListener(
-                  v ->
-                      dialog()
-                          .setTitle("완독 책 비우기")
-                          .setMessage(
-                              "완독한 책 "
-                                  + doneFiles.size()
-                                  + "권 ("
-                                  + RemoteBooks.formatSize(fDoneBytes)
-                                  + ")을 보관함에서 지웁니다.")
-                          .setPositiveButton(
-                              "비우기",
-                              (d, w) -> {
-                                checked.removeAll(doneFiles);
-                                deleteRemoteCacheFiles(doneFiles);
-                                toast("완독 책 " + doneFiles.size() + "권을 비웠습니다.");
-                                rebuildRef[0].run();
-                              })
-                          .setNegativeButton("취소", null)
-                          .show());
-              chipRow.addView(doneChip);
-            }
-
-            if (!partialFiles.isEmpty()) {
-              long fPartialBytes = partialBytes;
-              TextView partChip =
-                  makeChip.apply(
-                      "미완료 정리 ("
-                          + partialFiles.size()
-                          + " · "
-                          + RemoteBooks.formatSize(fPartialBytes)
-                          + ")",
-                      false);
-              partChip.setOnClickListener(
-                  v ->
-                      dialog()
-                          .setTitle("미완료 파일 정리")
-                          .setMessage(
-                              "받다가 중단된 파일 "
-                                  + partialFiles.size()
-                                  + "건 ("
-                                  + RemoteBooks.formatSize(fPartialBytes)
-                                  + ")을 지웁니다.")
-                          .setPositiveButton(
-                              "정리",
-                              (d, w) -> {
-                                checked.removeAll(partialFiles);
-                                deleteRemoteCacheFiles(partialFiles);
-                                toast("미완료 파일 " + partialFiles.size() + "건을 정리했습니다.");
-                                rebuildRef[0].run();
-                              })
-                          .setNegativeButton("취소", null)
-                          .show());
-              chipRow.addView(partChip);
-            }
-          }
-
-          listBox.removeAllViews();
-          if (currentGroups.isEmpty()) {
-            TextView empty =
-                label(
-                    "보관함에 저장된 원격 책이 없습니다.\nPC·PikPak 원격 책을 열거나 미리 받으면 이곳에 저장됩니다.",
-                    13,
-                    muted,
-                    false);
-            empty.setGravity(Gravity.CENTER);
-            pad(empty, 8, 28);
-            listBox.addView(empty, -1, -2);
-            updateButtons.run();
-            return;
-          }
-
-          for (int gi = 0; gi < currentGroups.size(); gi++) {
-            RemoteCacheGroup group = currentGroups.get(gi);
-            if (gi > 0) {
-              View div = new View(this);
-              div.setBackgroundColor(surface);
-              listBox.addView(div, new LinearLayout.LayoutParams(-1, dp(1)));
-            }
-
-            boolean isExpanded = expanded.contains(group.grp);
-            LinearLayout headerRow = row();
-            pad(headerRow, 2, 10);
-            headerRow.setMinimumHeight(dp(58));
-
-            ImageView thumb = new ImageView(this);
-            thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            thumb.setBackground(shape(surface, 4));
-            thumb.setClipToOutline(true);
-            if (group.coverBook != null) loadCover(thumb, group.coverBook);
-            else thumb.setImageResource(R.drawable.book_blank);
-            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(dp(34), dp(48));
-            tlp.rightMargin = dp(10);
-            headerRow.addView(thumb, tlp);
-
-            LinearLayout meta = col();
-            TextView titleView = label(group.title, 15, ink, true);
-            titleView.setMaxLines(2);
-            titleView.setEllipsize(TextUtils.TruncateAt.END);
-            meta.addView(titleView);
-            String subText =
-                group.items.size()
-                    + (group.orphan ? "개  ·  " : "권  ·  ")
-                    + RemoteBooks.formatSize(group.totalBytes)
-                    + (isExpanded ? "  ·  접기 ▴" : "  ·  목록 보기 ▾");
-            TextView subView = label(subText, 12, muted, false);
-            subView.setPadding(0, dp(3), 0, 0);
-            one(subView);
-            meta.addView(subView);
-            weight(headerRow, meta);
-
-            TextView clearGrpBtn = label("비우기", 13, danger, true);
-            pad(clearGrpBtn, 10, 10);
-            clearGrpBtn.setMinimumHeight(dp(44));
-            clearGrpBtn.setGravity(Gravity.CENTER);
-            clearGrpBtn.setOnClickListener(v -> confirmDeleteGroup.accept(group));
-            headerRow.addView(clearGrpBtn);
-
-            headerRow.setOnClickListener(
-                v -> {
-                  if (expanded.contains(group.grp)) expanded.remove(group.grp);
-                  else expanded.add(group.grp);
-                  renderOnlyRef[0].run();
-                });
-            listBox.addView(headerRow, -1, -2);
-
-            if (isExpanded) {
-              LinearLayout subList = col();
-              subList.setBackground(shape(surface, 8));
-              subList.setPadding(dp(6), dp(4), dp(4), dp(4));
-              LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(-1, -2);
-              slp.bottomMargin = dp(8);
-              for (int ei = 0; ei < group.items.size(); ei++) {
-                RemoteCacheEntry entry = group.items.get(ei);
-                LinearLayout volRow = row();
-                pad(volRow, 2, 6);
-                volRow.setMinimumHeight(dp(46));
-
-                CheckBox cb = new CheckBox(builder.getContext());
-                cb.setChecked(checked.contains(entry.item.fileName));
-                cb.setOnCheckedChangeListener(
-                    (btn, isChecked) -> {
-                      if (isChecked) checked.add(entry.item.fileName);
-                      else checked.remove(entry.item.fileName);
-                      updateButtons.run();
-                    });
-                volRow.addView(cb, new LinearLayout.LayoutParams(-2, -2));
-
-                LinearLayout vmeta = col();
-                TextView vTitle = label(entry.shortTitle, 14, ink, true);
-                one(vTitle);
-                vmeta.addView(vTitle);
-                TextView vSub =
-                    label(
-                        entry.subtitle,
-                        12,
-                        !entry.item.complete || entry.missing || group.orphan ? danger : muted,
-                        false);
-                vSub.setPadding(0, dp(2), 0, 0);
-                one(vSub);
-                vmeta.addView(vSub);
-                weight(volRow, vmeta);
-
-                TextView delBtn = label("삭제", 12, danger, true);
-                pad(delBtn, 8, 8);
-                delBtn.setMinimumHeight(dp(40));
-                delBtn.setGravity(Gravity.CENTER);
-                delBtn.setOnClickListener(v -> confirmDeleteEntry.accept(entry));
-                volRow.addView(delBtn);
-
-                volRow.setOnClickListener(v -> cb.setChecked(!cb.isChecked()));
-                subList.addView(volRow, -1, -2);
-              }
-              listBox.addView(subList, slp);
-            }
-          }
-          updateButtons.run();
-        };
-
-    rebuildRef[0] =
-        () -> {
-          final int gen = ++loadGen[0];
-          final int modeSnapshot = sortMode[0];
-          if (currentGroups.isEmpty()) {
-            summaryView.setText("보관함 확인 중…");
-            chipScroll.setVisibility(View.GONE);
-          }
-          worker.execute(
-              () -> {
-                List<RemoteCacheGroup> loaded = buildRemoteCacheGroups(modeSnapshot);
-                runOnUiThread(
-                    () -> {
-                      if (isDestroyed() || gen != loadGen[0]) return;
-                      currentGroups.clear();
-                      currentGroups.addAll(loaded);
-                      renderOnlyRef[0].run();
-                    });
-              });
-        };
-
-    rebuildRef[0].run();
-
-    AlertDialog dlg =
-        builder
-            .setTitle("원격 보관함")
-            .setView(rootBox)
-            .setPositiveButton("모두 지우기", null)
-            .setNegativeButton("닫기", null)
-            .create();
-    holder[0] = dlg;
-    dlg.setOnShowListener(
-        di -> {
-          updateButtons.run();
-          Button pos = dlg.getButton(DialogInterface.BUTTON_POSITIVE);
-          if (pos != null) {
-            pos.setOnClickListener(
-                v -> {
-                  if (currentGroups.isEmpty()) return;
-                  if (!checked.isEmpty()) {
-                    List<String> toDelete = new ArrayList<>(checked);
-                    long selBytes = 0;
-                    for (RemoteCacheGroup g : currentGroups)
-                      for (RemoteCacheEntry e : g.items)
-                        if (checked.contains(e.item.fileName)) selBytes += e.item.bytes;
-                    dialog()
-                        .setTitle("선택 항목 삭제")
-                        .setMessage(
-                            "선택한 "
-                                + toDelete.size()
-                                + "개 ("
-                                + RemoteBooks.formatSize(selBytes)
-                                + ")을 휴대폰 보관함에서 지웁니다.")
-                        .setPositiveButton(
-                            "삭제",
-                            (d2, w2) -> {
-                              checked.clear();
-                              deleteRemoteCacheFiles(toDelete);
-                              toast(toDelete.size() + "개 항목을 보관함에서 삭제했습니다.");
-                              rebuildRef[0].run();
-                            })
-                        .setNegativeButton("취소", null)
-                        .show();
-                  } else {
-                    long[] u = RemoteBooks.usage(this);
-                    dialog()
-                        .setTitle("보관함 비우기")
-                        .setMessage(
-                            "보관함 전체 ("
-                                + RemoteBooks.formatSize(u[1])
-                                + ")을 휴대폰에서 지웁니다. 다시 읽으려면 원격 폴더에서 다시 받아야 합니다.")
-                        .setPositiveButton(
-                            "지우기",
-                            (d2, w2) -> {
-                              checked.clear();
-                              clearAllRemoteCache();
-                              toast("원격 보관함을 비웠습니다.");
-                              rebuildRef[0].run();
-                            })
-                        .setNegativeButton("취소", null)
-                        .show();
-                  }
-                });
-          }
-        });
-    dlg.show();
+    RemoteStorageUi.show(this);
   }
 
   static final int SOURCE_ON = 0, SOURCE_CACHED_ONLY = 1, SOURCE_HIDDEN = 2;
@@ -1598,6 +1194,9 @@ public final class Main extends Activity {
       }
       if (sectionAdapter != null) sectionAdapter.notifyDataSetChanged();
     }
+    if (shelfRecycler != null) {
+      shelfRecycler.applyCoverScaleType();
+    }
   }
 
   int coverWidthDp() {
@@ -1628,6 +1227,9 @@ public final class Main extends Activity {
     }
     if (sectionAdapter != null) {
       sectionAdapter.setThumbWidthDp(clamped);
+    }
+    if (shelfRecycler != null) {
+      shelfRecycler.applyThumbWidth(clamped);
     }
   }
 
@@ -2502,6 +2104,7 @@ public final class Main extends Activity {
     gridVolumes = false;
     shelfList = null;
     sectionAdapter = null;
+    shelfRecycler = null;
     scanBanner = null;
     boolean reopenDownloadPopup = downloadPopupOpen;
     downloadPopupScrim = null;
@@ -2627,7 +2230,8 @@ public final class Main extends Activity {
     pull.setOnChildScrollUpCallback(
         (parent, child) ->
             (grid != null && grid.canScrollVertically(-1))
-                || (shelfList != null && shelfList.canScrollVertically(-1)));
+                || (shelfList != null && shelfList.canScrollVertically(-1))
+                || (shelfRecycler != null && shelfRecycler.recycler.canScrollVertically(-1)));
     pull.setOnRefreshListener(
         () -> {
           if (!refreshSources(true)) pull.setRefreshing(false);
@@ -2702,8 +2306,9 @@ public final class Main extends Activity {
     }
     List<SeriesEntry> list = new ArrayList<>(entries.size());
     String q = query.toLowerCase(Locale.ROOT);
+    boolean includeComicMeta = Library.isComicInfoExtendedEnabled(this);
     for (SeriesEntry entry : entries.values()) {
-      if (entry.matches(shelf, filter, q)) list.add(entry);
+      if (entry.matches(shelf, filter, q, includeComicMeta)) list.add(entry);
     }
     int sort = currentSort();
     boolean desc = currentSortDesc();
@@ -2784,7 +2389,14 @@ public final class Main extends Activity {
           sections.add(new StarSection(r, buckets[r]));
         }
       }
-      starSectionList(pane, sections, true);
+      if (ShelfRecyclerController.isEnabled(this) && !arrangeMode) {
+        shelfRecycler =
+            new ShelfRecyclerController(
+                this, ShelfRecyclerController.fromSections(sections, true), false, recent != null);
+        pane.addView(shelfRecycler.recycler, new LinearLayout.LayoutParams(-1, 0, 1));
+      } else {
+        starSectionList(pane, sections, true);
+      }
     } else {
       LinearLayout flatHeader = row();
       pad(flatHeader, 18, 4);
@@ -2804,7 +2416,12 @@ public final class Main extends Activity {
         SeriesEntry e = list.get(i);
         covers.add(new CoverItem(e.rep, e.displayTitle, e.subtitleWithStar, e.remoteState));
       }
-      if (sort == SORT_CUSTOM) {
+      if (ShelfRecyclerController.isEnabled(this) && !arrangeMode) {
+        shelfRecycler =
+            new ShelfRecyclerController(
+                this, ShelfRecyclerController.fromCovers(covers), false, recent != null);
+        pane.addView(shelfRecycler.recycler, new LinearLayout.LayoutParams(-1, 0, 1));
+      } else if (sort == SORT_CUSTOM) {
         List<StarSection> flat = new ArrayList<>(1);
         flat.add(new StarSection(-1, covers));
         starSectionList(pane, flat, false);
@@ -4129,6 +3746,10 @@ public final class Main extends Activity {
     sub.setCompoundDrawablesRelative(null, null, d, null);
   }
 
+  void applyRemoteIcon(TextView sub, int remoteState) {
+    remoteMark(sub, remoteState);
+  }
+
   String shelfTitle(String title) {
     return Order.shelfTitle(title, prefs.getBoolean("hideVolumeTags", true));
   }
@@ -4145,6 +3766,9 @@ public final class Main extends Activity {
     t.setMaxLines(2);
     weight(title, t);
     title.addView(label(volumes.size() + "권", 13, muted, true));
+    if (Library.isComicInfoExtendedEnabled(this)) {
+      addComicInfoCardIfAvailable(pane, volumes);
+    }
     List<CoverItem> covers = new ArrayList<>(volumes.size());
     for (int i = 0; i < volumes.size(); i++) {
       Library.Book b = volumes.get(i);
@@ -4183,7 +3807,75 @@ public final class Main extends Activity {
                   : REMOTE_CLOUD);
       covers.add(new CoverItem(b, display, sub, remoteState));
     }
-    coverGrid(pane, covers, true);
+    if (ShelfRecyclerController.isEnabled(this)) {
+      shelfRecycler =
+          new ShelfRecyclerController(
+              this, ShelfRecyclerController.fromCovers(covers), true, false);
+      pane.addView(shelfRecycler.recycler, new LinearLayout.LayoutParams(-1, 0, 1));
+    } else {
+      coverGrid(pane, covers, true);
+    }
+  }
+
+  void addComicInfoCardIfAvailable(LinearLayout pane, List<Library.Book> volumes) {
+    String writer = "", genre = "", publisher = "", year = "", summary = "";
+    for (Library.Book b : volumes) {
+      if (writer.isEmpty() && !b.writer.isEmpty()) writer = b.writer;
+      if (genre.isEmpty() && !b.genre.isEmpty()) genre = b.genre;
+      if (publisher.isEmpty() && !b.publisher.isEmpty()) publisher = b.publisher;
+      if (year.isEmpty() && !b.year.isEmpty()) year = b.year;
+      if (summary.isEmpty() && !b.summary.isEmpty()) summary = b.summary;
+    }
+    if (writer.isEmpty() && genre.isEmpty() && publisher.isEmpty() && year.isEmpty() && summary.isEmpty()) {
+      return;
+    }
+    LinearLayout card = col();
+    GradientDrawable bgShape = new GradientDrawable();
+    bgShape.setColor(surface);
+    bgShape.setCornerRadius(dp(12));
+    card.setBackground(bgShape);
+    card.setPadding(dp(14), dp(10), dp(14), dp(10));
+    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
+    clp.setMargins(dp(16), 0, dp(16), dp(8));
+
+    List<String> topMeta = new ArrayList<>();
+    if (!writer.isEmpty()) topMeta.add(writer);
+    if (!publisher.isEmpty()) topMeta.add(publisher);
+    if (!year.isEmpty()) topMeta.add(year);
+    String headerLine = topMeta.isEmpty() ? "작품 정보" : TextUtils.join("  ·  ", topMeta);
+
+    LinearLayout header = row();
+    TextView hdrText = label(headerLine, 13, ink, true);
+    one(hdrText);
+    weight(header, hdrText);
+    TextView toggleLabel = label("펼치기 ▾", 12, accent, true);
+    header.addView(toggleLabel);
+    card.addView(header, -1, -2);
+
+    LinearLayout details = col();
+    details.setVisibility(View.GONE);
+    details.setPadding(0, dp(8), 0, 0);
+    if (!genre.isEmpty()) {
+      TextView gView = label("장르: " + genre, 12, muted, true);
+      details.addView(gView);
+    }
+    if (!summary.isEmpty()) {
+      TextView sView = label(summary, 13, ink, false);
+      sView.setPadding(0, dp(genre.isEmpty() ? 0 : 6), 0, 0);
+      details.addView(sView);
+    }
+    if (details.getChildCount() == 0) {
+      toggleLabel.setVisibility(View.GONE);
+    } else {
+      card.addView(details, -1, -2);
+      card.setOnClickListener(
+          v -> {
+            boolean open = details.getVisibility() != View.VISIBLE;
+            details.setVisibility(open ? View.VISIBLE : View.GONE);
+            toggleLabel.setText(open ? "접기 ▴" : "펼치기 ▾");
+          });
+    }
+    pane.addView(card, clp);
   }
 
   void pick(String title, String key, String[] labels, Runnable after) {
@@ -4499,7 +4191,7 @@ public final class Main extends Activity {
         .show();
   }
 
-  /** PC 원격 폴더(WebDAV): 주소·계정·비밀번호. 주소 칸에 https://계정:비밀번호@주소 형태의 연결 코드를 붙여도 된다. */
+  /** PC 원격 폴더(WebDAV): 주소·계정·비밀번호. https://계정:비밀번호@주소 또는 ccomics://pair 코드를 붙여도 된다. */
   void remote() {
     LinearLayout box = col();
     pad(box, 22, 8);
@@ -4520,25 +4212,25 @@ public final class Main extends Activity {
             (d, w) -> {
               String address = e[0].getText().toString().trim();
               String user = e[1].getText().toString().trim(), pass = e[2].getText().toString();
-              okhttp3.HttpUrl u = okhttp3.HttpUrl.parse(address);
-              if (u == null || !u.isHttps()) {
+              SourceConnectorUi.PairingPayload parsed =
+                  SourceConnectorUi.parsePairingInput(address);
+              if (parsed == null) {
                 alert("주소 확인", "https://로 시작하는 PC 원격 폴더 주소나 연결 코드를 붙여 넣으세요.");
                 return;
               }
-              if (!u.username().isEmpty()) {
-                user = u.username();
-                pass = u.password();
-                u = u.newBuilder().username("").password("").build();
-              }
-              String url = u.toString();
-              if (!url.endsWith("/")) url += "/";
-              String fu = url, fuser = user, fpass = pass;
+              if (!parsed.user.isEmpty()) user = parsed.user;
+              if (!parsed.pass.isEmpty()) pass = parsed.pass;
+              String fu = parsed.url, fLan = parsed.lanUrl, fuser = user, fpass = pass;
               new Thread(
                   () -> {
                     try {
                       WebDav.list(fu, WebDav.auth(fuser, fpass));
                       long id = db.register(fu, fuser, fpass);
                       db.reconnect(id);
+                      if (!fLan.isEmpty()) {
+                        prefs.edit().putString("sourceLanUrl-" + id, fLan).apply();
+                        WebDav.syncLanSettings(this, db);
+                      }
                       runOnUiThread(
                           () -> {
                             setSourceMode(id, SOURCE_ON);
@@ -4897,7 +4589,13 @@ public final class Main extends Activity {
               worker.execute(
                   () -> {
                     db.removeSource(src.id);
-                    prefs.edit().remove("sourceMode-" + src.id).apply();
+                    prefs
+                        .edit()
+                        .remove("sourceMode-" + src.id)
+                        .remove("sourceLanUrl-" + src.id)
+                        .remove("fastIndexEtag-" + src.id)
+                        .apply();
+                    WebDav.syncLanSettings(this, db);
                     if (kind == Library.SOURCE_LOCAL && src.url.startsWith("content://")) {
                       try {
                         getContentResolver()
@@ -6699,6 +6397,12 @@ public final class Main extends Activity {
     opt.setTextColor(fg);
     pad(opt, 6, 8);
     bottom.addView(opt);
+    if (ReaderThumbGrid.isEnabled(this)) {
+      TextView thumbBtn = action("목록", this::openReaderThumbGrid);
+      thumbBtn.setTextColor(fg);
+      pad(thumbBtn, 6, 8);
+      bottom.addView(thumbBtn);
+    }
     seek.setOnSeekBarChangeListener(
         new SeekBar.OnSeekBarChangeListener() {
           public void onStartTrackingTouch(SeekBar s) {
@@ -7156,7 +6860,26 @@ public final class Main extends Activity {
     }
   }
 
+  void openReaderThumbGrid() {
+    if (reader == null || frame == null) return;
+    closeReaderThumbGrid();
+    if (overlay != null) toggleReaderMenu();
+    thumbGrid = new ReaderThumbGrid(this, reader, this::closeReaderThumbGrid);
+    frame.addView(thumbGrid.root, new FrameLayout.LayoutParams(-1, -1));
+    ViewCompat.requestApplyInsets(thumbGrid.root);
+  }
+
+  void closeReaderThumbGrid() {
+    if (thumbGrid != null) {
+      if (frame != null) frame.removeView(thumbGrid.root);
+      thumbGrid.close();
+      thumbGrid = null;
+      if (reader != null && overlay == null && settingsPage == SETTINGS_NONE) immersive();
+    }
+  }
+
   void leaveReader() {
+    closeReaderThumbGrid();
     closeSettings();
     closeTouchZoneEditor();
     requestId++;
@@ -7241,6 +6964,10 @@ public final class Main extends Activity {
   }
 
   public void onBackPressed() {
+    if (thumbGrid != null) {
+      closeReaderThumbGrid();
+      return;
+    }
     if (downloadPopupOpen && downloadPopupScrim != null) {
       hideDownloadQueuePopup();
       return;
@@ -7286,6 +7013,7 @@ public final class Main extends Activity {
   }
 
   protected void onDestroy() {
+    closeReaderThumbGrid();
     if (dragController != null) dragController.cancel();
     if (reader != null) {
       reader.saveSync();

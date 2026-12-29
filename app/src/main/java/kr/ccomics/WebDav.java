@@ -1,5 +1,6 @@
 package kr.ccomics;
 
+import android.content.Context;
 import android.util.Xml;
 import java.io.*;
 import java.net.ConnectException;
@@ -8,21 +9,46 @@ import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
 import java.nio.channels.*;
 import java.nio.charset.StandardCharsets;
-import java.text.SimpleDateFormat;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import okhttp3.*;
+import org.json.JSONArray;
+import org.json.JSONObject;
 import org.xmlpull.v1.XmlPullParser;
 
 /** 원격 폴더(WebDAV over HTTPS — PC 서버·PikPak 등) 목록 읽기와 부분 읽기. */
 final class WebDav {
   static final String PIKPAK_DEFAULT_URL = "https://dav.pikpak.ai/";
+  static final String PREF_PC_LAN_DIRECT = "pcLanDirectEnabled";
+  static final String PREF_PC_FAST_INDEX = "pcFastIndexEnabled";
+  static final String PREF_QR_PAIRING = "qrPairingEnabled";
 
   static final OkHttpClient CLIENT;
+  static final OkHttpClient LAN_PROBE_CLIENT;
 
   private static final java.util.concurrent.atomic.AtomicLong PIKPAK_COOLDOWN_UNTIL =
       new java.util.concurrent.atomic.AtomicLong();
+
+  private static final long LAN_PROBE_TTL_MS = 30_000L;
+  private static final ConcurrentHashMap<String, String> LAN_ROOTS = new ConcurrentHashMap<>();
+  private static final ConcurrentHashMap<String, LanProbeEntry> LAN_PROBES =
+      new ConcurrentHashMap<>();
+  static volatile boolean lanDirectEnabled = false;
+
+  private static final class LanProbeEntry {
+    final boolean reachable;
+    final long checkedAt;
+
+    LanProbeEntry(boolean reachable, long checkedAt) {
+      this.reachable = reachable;
+      this.checkedAt = checkedAt;
+    }
+  }
 
   static {
     Dispatcher d = new Dispatcher();
@@ -36,6 +62,272 @@ final class WebDav {
             .readTimeout(20, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build();
+    LAN_PROBE_CLIENT =
+        new OkHttpClient.Builder()
+            .connectTimeout(800, TimeUnit.MILLISECONDS)
+            .readTimeout(800, TimeUnit.MILLISECONDS)
+            .writeTimeout(800, TimeUnit.MILLISECONDS)
+            .retryOnConnectionFailure(false)
+            .build();
+  }
+
+  static boolean isLanDirectEnabled(Context ctx) {
+    return ctx != null && ctx.getSharedPreferences("options", 0).getBoolean(PREF_PC_LAN_DIRECT, false);
+  }
+
+  static boolean isFastIndexEnabled(Context ctx) {
+    return ctx != null && ctx.getSharedPreferences("options", 0).getBoolean(PREF_PC_FAST_INDEX, false);
+  }
+
+  static boolean isQrPairingEnabled(Context ctx) {
+    return ctx != null && ctx.getSharedPreferences("options", 0).getBoolean(PREF_QR_PAIRING, false);
+  }
+
+  /** LAN 직결 URL은 사설 네트워크(RFC1918·Tailscale 100.x·localhost·.local)만 허용한다. */
+  static boolean isPrivateLanUrl(String url) {
+    if (url == null || url.isEmpty()) return false;
+    HttpUrl u = HttpUrl.parse(url.trim());
+    if (u == null) return false;
+    if (!"http".equals(u.scheme()) && !"https".equals(u.scheme())) return false;
+    String h = u.host().toLowerCase(Locale.ROOT);
+    if ("localhost".equals(h)
+        || "127.0.0.1".equals(h)
+        || "::1".equals(h)
+        || "[::1]".equals(h)
+        || h.endsWith(".local")) return true;
+    String[] parts = h.split("\\.");
+    if (parts.length == 4) {
+      try {
+        int a = Integer.parseInt(parts[0]);
+        int b = Integer.parseInt(parts[1]);
+        int c = Integer.parseInt(parts[2]);
+        int d = Integer.parseInt(parts[3]);
+        if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255)
+          return false;
+        if (a == 10) return true;
+        if (a == 192 && b == 168) return true;
+        if (a == 172 && b >= 16 && b <= 31) return true;
+        if (a == 100 && b >= 64 && b <= 127) return true; // Tailscale direct peer
+      } catch (NumberFormatException ignored) {
+      }
+    }
+    return false;
+  }
+
+  static void registerLanRoot(String remoteRootUrl, String lanRootUrl) {
+    if (remoteRootUrl == null || remoteRootUrl.isEmpty()) return;
+    String key = remoteRootUrl.endsWith("/") ? remoteRootUrl : remoteRootUrl + "/";
+    if (lanRootUrl == null || lanRootUrl.trim().isEmpty()) {
+      LAN_ROOTS.remove(key);
+      return;
+    }
+    String clean = lanRootUrl.trim();
+    if (!isPrivateLanUrl(clean)) return;
+    if (!clean.endsWith("/")) clean += "/";
+    LAN_ROOTS.put(key, clean);
+    LAN_PROBES.remove(clean);
+  }
+
+  static void clearLanRoots() {
+    LAN_ROOTS.clear();
+    LAN_PROBES.clear();
+  }
+
+  static void invalidateLanReachability() {
+    LAN_PROBES.clear();
+  }
+
+  static void syncLanSettings(Context ctx, Library db) {
+    if (ctx == null) return;
+    android.content.SharedPreferences p = ctx.getSharedPreferences("options", 0);
+    lanDirectEnabled = p.getBoolean(PREF_PC_LAN_DIRECT, false);
+    LAN_ROOTS.clear();
+    if (db != null) {
+      for (Library.Source s : db.remoteSources()) {
+        String lan = p.getString("sourceLanUrl-" + s.id, "");
+        if (lan != null && !lan.isEmpty()) registerLanRoot(s.url, lan);
+      }
+    }
+    LAN_PROBES.clear();
+  }
+
+  /**
+   * LAN 직결 모드가 켜져 있고 해당 PC 서버의 LAN 주소가 450ms 안에 응답하면
+   * 전송 경로만 LAN 주소로 치환한다(DB 키·보관 파일명은 항상 원본 HTTPS 주소 유지).
+   */
+  static String resolveTransportUrl(String canonicalUrl, String auth) {
+    if (!lanDirectEnabled || canonicalUrl == null || LAN_ROOTS.isEmpty() || isPikPak(canonicalUrl)) {
+      return canonicalUrl;
+    }
+    String matchedRemote = null;
+    String matchedLan = null;
+    for (Map.Entry<String, String> e : LAN_ROOTS.entrySet()) {
+      if (canonicalUrl.startsWith(e.getKey())) {
+        if (matchedRemote == null || e.getKey().length() > matchedRemote.length()) {
+          matchedRemote = e.getKey();
+          matchedLan = e.getValue();
+        }
+      }
+    }
+    if (matchedRemote == null || matchedLan == null) return canonicalUrl;
+    long now = System.currentTimeMillis();
+    LanProbeEntry cached = LAN_PROBES.get(matchedLan);
+    boolean reachable;
+    if (cached != null && now - cached.checkedAt < LAN_PROBE_TTL_MS) {
+      reachable = cached.reachable;
+    } else {
+      reachable = probeLanRoot(matchedLan, auth);
+      LAN_PROBES.put(matchedLan, new LanProbeEntry(reachable, System.currentTimeMillis()));
+    }
+    if (!reachable) return canonicalUrl;
+    return matchedLan + canonicalUrl.substring(matchedRemote.length());
+  }
+
+  private static boolean probeLanRoot(String lanRoot, String auth) {
+    try {
+      Request.Builder rb = new Request.Builder().url(lanRoot).head();
+      if (auth != null && !auth.isEmpty()) rb.header("Authorization", auth);
+      try (Response res = LAN_PROBE_CLIENT.newCall(rb.build()).execute()) {
+        int code = res.code();
+        return code == 200 || code == 204 || code == 207 || code == 301 || code == 302 || code == 405;
+      }
+    } catch (Exception ignored) {
+      return false;
+    }
+  }
+
+  static final class FastIndexItem {
+    final String relPath;
+    final String cover;
+    final long size;
+    final long mtime;
+
+    FastIndexItem(String relPath, long size, long mtime, String cover) {
+      this.relPath = relPath;
+      this.size = size;
+      this.mtime = mtime;
+      this.cover = cover == null ? "" : cover;
+    }
+  }
+
+  static final class FastIndexResult {
+    final boolean notModified;
+    final String etag;
+    final List<FastIndexItem> items;
+
+    FastIndexResult(boolean notModified, String etag, List<FastIndexItem> items) {
+      this.notModified = notModified;
+      this.etag = etag == null ? "" : etag;
+      this.items = items;
+    }
+  }
+
+  /**
+   * PC 서버 2.0의 단일 경량 JSON 인덱스(.ccomics/index.json)를 ETag 조건부 요청으로 조회한다.
+   * 서버가 인덱스를 아직 제공하지 않으면(404 등) null을 반환해 기존 PROPFIND로 자동 폴백한다.
+   */
+  static FastIndexResult fetchFastIndex(String rootUrl, String auth, String prevEtag)
+      throws IOException {
+    if (!isUrl(rootUrl) || isPikPak(rootUrl)) return null;
+    String base = rootUrl.endsWith("/") ? rootUrl : rootUrl + "/";
+    String canonicalIndex = base + ".ccomics/index.json";
+    String wireUrl = resolveTransportUrl(canonicalIndex, auth);
+    Request.Builder rb = new Request.Builder().url(wireUrl).get();
+    if (auth != null && !auth.isEmpty()) rb.header("Authorization", auth);
+    if (prevEtag != null && !prevEtag.isEmpty()) rb.header("If-None-Match", prevEtag);
+    try (Response res = call(rb.build())) {
+      if (res.code() == 304) return new FastIndexResult(true, prevEtag, Collections.emptyList());
+      if (res.code() == 401 || res.code() == 403) throw fail(res.code(), canonicalIndex);
+      if (res.code() != 200) return null;
+      ResponseBody body = res.body();
+      if (body == null) return null;
+      String raw = body.string();
+      String etag = res.header("ETag", "");
+      JSONObject obj = new JSONObject(raw);
+      JSONArray arr = obj.optJSONArray("files");
+      if (arr == null) return null;
+      List<FastIndexItem> items = new ArrayList<>(arr.length());
+      for (int i = 0; i < arr.length(); i++) {
+        JSONObject it = arr.optJSONObject(i);
+        if (it == null) continue;
+        String path = it.optString("path", "").trim();
+        if (path.isEmpty()) continue;
+        items.add(
+            new FastIndexItem(
+                path, it.optLong("size", 0L), it.optLong("mtime", 0L), it.optString("cover", "")));
+      }
+      return new FastIndexResult(false, etag, items);
+    } catch (IOException e) {
+      if (!wireUrl.equals(canonicalIndex)) {
+        invalidateLanReachability();
+        return fetchFastIndexDirect(canonicalIndex, auth, prevEtag);
+      }
+      throw e;
+    } catch (Exception ignored) {
+      return null;
+    }
+  }
+
+  private static FastIndexResult fetchFastIndexDirect(
+      String canonicalIndex, String auth, String prevEtag) throws IOException {
+    Request.Builder rb = new Request.Builder().url(canonicalIndex).get();
+    if (auth != null && !auth.isEmpty()) rb.header("Authorization", auth);
+    if (prevEtag != null && !prevEtag.isEmpty()) rb.header("If-None-Match", prevEtag);
+    try (Response res = call(rb.build())) {
+      if (res.code() == 304) return new FastIndexResult(true, prevEtag, Collections.emptyList());
+      if (res.code() == 401 || res.code() == 403) throw fail(res.code(), canonicalIndex);
+      if (res.code() != 200) return null;
+      ResponseBody body = res.body();
+      if (body == null) return null;
+      JSONObject obj = new JSONObject(body.string());
+      JSONArray arr = obj.optJSONArray("files");
+      if (arr == null) return null;
+      List<FastIndexItem> items = new ArrayList<>(arr.length());
+      for (int i = 0; i < arr.length(); i++) {
+        JSONObject it = arr.optJSONObject(i);
+        if (it == null) continue;
+        String path = it.optString("path", "").trim();
+        if (path.isEmpty()) continue;
+        items.add(
+            new FastIndexItem(
+                path, it.optLong("size", 0L), it.optLong("mtime", 0L), it.optString("cover", "")));
+      }
+      return new FastIndexResult(false, res.header("ETag", ""), items);
+    } catch (IOException e) {
+      throw e;
+    } catch (Exception ignored) {
+      return null;
+    }
+  }
+
+  /** PC 서버가 사전 생성해 둔 경량 표지 썸네일(.ccomics/covers/<name>)을 1회 GET으로 내려받는다. */
+  static byte[] fetchPrebuiltCover(String rootUrl, String auth, String coverName) {
+    if (!isUrl(rootUrl) || coverName == null || coverName.isEmpty() || coverName.contains("/") || coverName.contains("..")) {
+      return null;
+    }
+    String base = rootUrl.endsWith("/") ? rootUrl : rootUrl + "/";
+    String canonical = base + ".ccomics/covers/" + coverName;
+    String wire = resolveTransportUrl(canonical, auth);
+    Request.Builder rb = new Request.Builder().url(wire).get();
+    if (auth != null && !auth.isEmpty()) rb.header("Authorization", auth);
+    try (Response res = call(rb.build())) {
+      if (res.code() != 200 || res.body() == null) return null;
+      byte[] bytes = res.body().bytes();
+      return bytes.length > 64 && bytes.length <= (2 << 20) ? bytes : null;
+    } catch (Exception ignored) {
+      return null;
+    }
+  }
+
+  /** 상대 경로(예: "만화/원피스 1권.zip")를 원본 rootUrl 기준 정상 인코딩된 URL로 합친다. */
+  static String buildChildUrl(String rootUrl, String relPath) {
+    HttpUrl base = HttpUrl.parse(rootUrl.endsWith("/") ? rootUrl : rootUrl + "/");
+    if (base == null) return rootUrl + relPath;
+    HttpUrl.Builder b = base.newBuilder();
+    for (String seg : relPath.replace('\\', '/').split("/")) {
+      if (!seg.isEmpty()) b.addPathSegment(seg);
+    }
+    return b.build().toString();
   }
 
   static void waitPikPakCooldownIfNeeded(String url) throws InterruptedIOException {
@@ -213,12 +505,16 @@ final class WebDav {
 
   /** 폴더 바로 아래 항목을 돌려준다(폴더 자신은 뺀다). 429·5xx·일시 끊김은 짧게 재시도한다. */
   static List<Entry> list(String dirUrl, String auth) throws IOException {
-    HttpUrl base = HttpUrl.get(dirUrl.endsWith("/") ? dirUrl : dirUrl + "/");
+    String canonicalDir = dirUrl.endsWith("/") ? dirUrl : dirUrl + "/";
+    HttpUrl canonicalBase = HttpUrl.get(canonicalDir);
+    String wireDir = resolveTransportUrl(canonicalDir, auth);
+    boolean usedLan = !wireDir.equals(canonicalDir);
+    HttpUrl wireBase = HttpUrl.get(wireDir);
     IOException last = null;
     for (int attempt = 0; attempt < 4; attempt++) {
       Request.Builder req =
           new Request.Builder()
-              .url(base)
+              .url(wireBase)
               .header("Depth", "1")
               .method("PROPFIND", RequestBody.create(PROPFIND, XML));
       if (!auth.isEmpty()) req.header("Authorization", auth);
@@ -231,10 +527,25 @@ final class WebDav {
         if (res.code() != 207 && res.code() != 200) throw fail(res.code(), dirUrl);
         ResponseBody body = res.body();
         if (body == null) throw new IOException(targetName(dirUrl) + "가 빈 응답을 보냈습니다.");
-        return parse(base, body.byteStream());
+        List<Entry> parsed = parse(wireBase, body.byteStream());
+        if (usedLan) {
+          for (Entry e : parsed) {
+            if (e.url != null && e.url.startsWith(wireDir)) {
+              e.url = canonicalDir + e.url.substring(wireDir.length());
+            }
+          }
+        }
+        return parsed;
       } catch (FileNotFoundException e) {
         throw e;
       } catch (InterruptedIOException e) {
+        if (usedLan) {
+          invalidateLanReachability();
+          usedLan = false;
+          wireDir = canonicalDir;
+          wireBase = canonicalBase;
+          continue;
+        }
         if (e instanceof SocketTimeoutException && attempt < 3) {
           last = e;
           sleepRetry(null, attempt);
@@ -242,6 +553,13 @@ final class WebDav {
         }
         throw e;
       } catch (IOException e) {
+        if (usedLan) {
+          invalidateLanReachability();
+          usedLan = false;
+          wireDir = canonicalDir;
+          wireBase = canonicalBase;
+          continue;
+        }
         if (attempt >= 3 || (e.getMessage() != null && e.getMessage().contains("비밀번호"))) throw e;
         last = e;
         sleepRetry(null, attempt);
@@ -357,18 +675,20 @@ final class WebDav {
   private static long httpDate(String v) {
     if (v == null || v.isEmpty()) return 0;
     try {
-      SimpleDateFormat f = new SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss zzz", Locale.US);
-      f.setTimeZone(TimeZone.getTimeZone("GMT"));
-      Date d = f.parse(v);
-      return d == null ? 0 : d.getTime();
+      return ZonedDateTime.parse(v, DateTimeFormatter.RFC_1123_DATE_TIME)
+          .toInstant()
+          .toEpochMilli();
     } catch (Exception ignored) {
     }
     try {
-      String norm = v.replaceFirst("\\.\\d+(Z|[+-]\\d\\d:?\\d\\d)$", "$1").replace("Z", "+0000");
-      SimpleDateFormat iso = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US);
-      Date d = iso.parse(norm);
-      return d == null ? 0 : d.getTime();
-    } catch (Exception e) {
+      return OffsetDateTime.parse(v, DateTimeFormatter.ISO_OFFSET_DATE_TIME)
+          .toInstant()
+          .toEpochMilli();
+    } catch (Exception ignored) {
+    }
+    try {
+      return Instant.parse(v).toEpochMilli();
+    } catch (Exception ignored) {
       return 0;
     }
   }
@@ -1022,7 +1342,7 @@ final class WebDav {
     private boolean open = true;
 
     QuickChannel(String url, String auth, long knownSize) throws IOException {
-      this.url = url;
+      this.url = resolveTransportUrl(url, auth);
       this.auth = auth == null ? "" : auth;
       long[] sizeOut = new long[1];
       byte[] tail = fetchInitialTail(knownSize, sizeOut);

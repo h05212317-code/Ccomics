@@ -20,8 +20,21 @@ final class Library extends SQLiteOpenHelper {
   final Context ctx;
   final File covers;
 
+  static final String PREF_COMIC_INFO_EXTENDED = "comicInfoExtendedEnabled";
+  static final String PREF_EXTRA_FORMATS = "extraFormatsEnabled";
+
+  static boolean isComicInfoExtendedEnabled(Context ctx) {
+    return ctx != null
+        && ctx.getSharedPreferences("options", 0).getBoolean(PREF_COMIC_INFO_EXTENDED, false);
+  }
+
+  static boolean isExtraFormatsEnabled(Context ctx) {
+    return ctx != null
+        && ctx.getSharedPreferences("options", 0).getBoolean(PREF_EXTRA_FORMATS, false);
+  }
+
   Library(Context c) {
-    super(c, "library.db", null, 6);
+    super(c, "library.db", null, 7);
     ctx = c;
     setWriteAheadLoggingEnabled(true);
     covers = new File(c.getFilesDir(), "covers");
@@ -44,7 +57,16 @@ final class Library extends SQLiteOpenHelper {
     db.execSQL("ALTER TABLE books ADD COLUMN comicSeries TEXT DEFAULT ''");
     db.execSQL("ALTER TABLE books ADD COLUMN comicNumber TEXT DEFAULT ''");
     db.execSQL("ALTER TABLE books ADD COLUMN customOrder INTEGER DEFAULT 0");
+    db.execSQL("ALTER TABLE books ADD COLUMN writer TEXT DEFAULT ''");
+    db.execSQL("ALTER TABLE books ADD COLUMN genre TEXT DEFAULT ''");
+    db.execSQL("ALTER TABLE books ADD COLUMN summary TEXT DEFAULT ''");
+    db.execSQL("ALTER TABLE books ADD COLUMN publisher TEXT DEFAULT ''");
+    db.execSQL("ALTER TABLE books ADD COLUMN year TEXT DEFAULT ''");
+    db.execSQL("ALTER TABLE books ADD COLUMN manga TEXT DEFAULT ''");
     db.execSQL("CREATE INDEX series_index ON books(grp)");
+    db.execSQL("CREATE INDEX IF NOT EXISTS books_source_idx ON books(source)");
+    db.execSQL("CREATE INDEX IF NOT EXISTS books_vis_idx ON books(missing, bundle)");
+    db.execSQL("CREATE INDEX IF NOT EXISTS books_fp_idx ON books(source, fingerprint)");
     db.execSQL("CREATE TABLE shelves(name TEXT PRIMARY KEY)");
     db.execSQL("CREATE TABLE marks(book INTEGER,page INTEGER,PRIMARY KEY(book,page))");
   }
@@ -61,11 +83,23 @@ final class Library extends SQLiteOpenHelper {
     if (from < 6) {
       db.execSQL("ALTER TABLE books ADD COLUMN customOrder INTEGER DEFAULT 0");
     }
+    if (from < 7) {
+      db.execSQL("ALTER TABLE books ADD COLUMN writer TEXT DEFAULT ''");
+      db.execSQL("ALTER TABLE books ADD COLUMN genre TEXT DEFAULT ''");
+      db.execSQL("ALTER TABLE books ADD COLUMN summary TEXT DEFAULT ''");
+      db.execSQL("ALTER TABLE books ADD COLUMN publisher TEXT DEFAULT ''");
+      db.execSQL("ALTER TABLE books ADD COLUMN year TEXT DEFAULT ''");
+      db.execSQL("ALTER TABLE books ADD COLUMN manga TEXT DEFAULT ''");
+      db.execSQL("CREATE INDEX IF NOT EXISTS books_source_idx ON books(source)");
+      db.execSQL("CREATE INDEX IF NOT EXISTS books_vis_idx ON books(missing, bundle)");
+      db.execSQL("CREATE INDEX IF NOT EXISTS books_fp_idx ON books(source, fingerprint)");
+    }
   }
 
   static class Book {
     long id, source, size, changed, opened;
     String url, title, series, grp, shelf, cover, error, comicSeries, comicNumber, fingerprint;
+    String writer, genre, summary, publisher, year, manga;
     int pages, page, rating, customOrder;
     boolean fav, done, rep, missing, manualGroup;
 
@@ -94,6 +128,12 @@ final class Library extends SQLiteOpenHelper {
       comicNumber = str(c, 21);
       customOrder = c.getInt(22);
       fingerprint = c.getColumnCount() > 23 ? str(c, 23) : "";
+      writer = c.getColumnCount() > 24 ? str(c, 24) : "";
+      genre = c.getColumnCount() > 25 ? str(c, 25) : "";
+      summary = c.getColumnCount() > 26 ? str(c, 26) : "";
+      publisher = c.getColumnCount() > 27 ? str(c, 27) : "";
+      year = c.getColumnCount() > 28 ? str(c, 28) : "";
+      manga = c.getColumnCount() > 29 ? str(c, 29) : "";
     }
 
     private static String str(Cursor c, int index) {
@@ -104,7 +144,7 @@ final class Library extends SQLiteOpenHelper {
 
   static final String SELECT =
       "SELECT"
-          + " id,source,url,title,series,grp,shelf,size,changed,pages,page,opened,done,fav,cover,rep,missing,error,rating,manualGroup,comicSeries,comicNumber,customOrder,fingerprint"
+          + " id,source,url,title,series,grp,shelf,size,changed,pages,page,opened,done,fav,cover,rep,missing,error,rating,manualGroup,comicSeries,comicNumber,customOrder,fingerprint,writer,genre,summary,publisher,year,manga"
           + " FROM books";
 
   List<Book> books() {
@@ -578,6 +618,18 @@ final class Library extends SQLiteOpenHelper {
       Notice notice,
       boolean pikpak,
       java.util.concurrent.atomic.AtomicBoolean cancelled) {
+    indexPendingWebDav(token, pending, notice, pikpak, cancelled, "", "", null);
+  }
+
+  private void indexPendingWebDav(
+      long token,
+      ArrayList<Long> pending,
+      Notice notice,
+      boolean pikpak,
+      java.util.concurrent.atomic.AtomicBoolean cancelled,
+      String fastRootUrl,
+      String fastAuth,
+      Map<String, String> prebuiltCoverByUrl) {
     final int[] done = {0};
     final int[] total = {pending.size()};
     List<Long> round = new ArrayList<>(pending);
@@ -595,7 +647,19 @@ final class Library extends SQLiteOpenHelper {
       boolean last = attempt == WEBDAV_RETRY_DELAYS_MS.length;
       int maxWorkers = attempt == 0 ? (pikpak ? 4 : 8) : (last ? 1 : 2);
       round =
-          indexWebDavRound(token, round, pending, notice, done, total, maxWorkers, last, cancelled);
+          indexWebDavRound(
+              token,
+              round,
+              pending,
+              notice,
+              done,
+              total,
+              maxWorkers,
+              last,
+              cancelled,
+              fastRootUrl,
+              fastAuth,
+              prebuiltCoverByUrl);
     }
   }
 
@@ -746,7 +810,10 @@ final class Library extends SQLiteOpenHelper {
       int[] total,
       int maxWorkers,
       boolean lastRound,
-      java.util.concurrent.atomic.AtomicBoolean cancelled) {
+      java.util.concurrent.atomic.AtomicBoolean cancelled,
+      String fastRootUrl,
+      String fastAuth,
+      Map<String, String> prebuiltCoverByUrl) {
     final int workers = Math.min(maxWorkers, Math.max(1, ids.size()));
     final ArrayDeque<Long> queue = new ArrayDeque<>(ids);
     final List<Long> failed = Collections.synchronizedList(new ArrayList<>());
@@ -795,63 +862,86 @@ final class Library extends SQLiteOpenHelper {
                 try {
                   Book b = get(id);
                   if (b == null) continue;
-                  try (Archive a = openForScan(b)) {
-                    int index = 0;
-                    for (int i = 0; i < a.pages.size(); i++)
-                      if (a.name(i).equals(b.cover)) {
-                        index = i;
-                        break;
-                      }
-                    Bitmap image = a.decodeCover(index, 320, 480);
-                    writeCover(id, image);
-                    image.recycle();
-                    int pageCount = a.pages.size();
-                    String fp = a.fingerprint();
-                    Archive.ComicInfo ci = a.comicInfo;
-                    boolean shouldFlush;
-                    synchronized (dbLock) {
-                      dbWrites.add(
-                          () -> {
-                            exec(
-                                "UPDATE books SET pages=?,page=min(page,?),done=CASE WHEN done=1 AND ?>pages THEN 0 ELSE done END,fingerprint=?,error='',bundle=0 WHERE id=?",
-                                pageCount,
-                                pageCount - 1,
-                                pageCount,
-                                fp,
-                                id);
-                            applyComicInfo(b, ci);
-                          });
-                      shouldFlush = dbWrites.size() >= 16;
-                    }
-                    if (shouldFlush) flushDb.run();
-                  } catch (Archive.Bundle bundle) {
-                    flushDb.run();
-                    ArrayList<Long> added = new ArrayList<>();
-                    synchronized (dbLock) {
-                      exec("UPDATE books SET bundle=1,pages=0,error='' WHERE id=?", id);
-                      expandBundle(b, bundle.volumes, token, added);
-                      pending.addAll(added);
-                    }
-                    if (!added.isEmpty()) {
-                      synchronized (queueLock) {
-                        queue.addAll(added);
-                        total[0] += added.size();
-                        queueLock.notifyAll();
+                  // PC 서버 2.0이 사전 생성한 25KB 표지 썸네일이 있으면 1MB 표지 이미지 수신을 건너뛴다.
+                  boolean gotPrebuiltCover = false;
+                  if (prebuiltCoverByUrl != null
+                      && !fastRootUrl.isEmpty()
+                      && b.cover.isEmpty()) {
+                    String preName = prebuiltCoverByUrl.get(b.url);
+                    if (preName != null && !preName.isEmpty()) {
+                      byte[] jpg = WebDav.fetchPrebuiltCover(fastRootUrl, fastAuth, preName);
+                      if (jpg != null) {
+                        try {
+                          writeCoverRaw(id, jpg);
+                          gotPrebuiltCover = true;
+                        } catch (IOException ignored) {
+                        }
                       }
                     }
-                  } catch (Exception e) {
-                    WebDav.forgetDirect(b.url);
-                    if (!lastRound) {
-                      failed.add(id);
-                      continue;
+                  }
+                  if (gotPrebuiltCover && b.pages > 0 && b.error.isEmpty()) {
+                    // 쪽수·지문은 이미 알고 있고 표지만 비어 있던 경우 ZIP 자체를 열지 않고 즉시 종료한다.
+                  } else {
+                    try (Archive a = openForScan(b)) {
+                      if (!gotPrebuiltCover) {
+                        int index = 0;
+                        for (int i = 0; i < a.pages.size(); i++)
+                          if (a.name(i).equals(b.cover)) {
+                            index = i;
+                            break;
+                          }
+                        Bitmap image = a.decodeCover(index, 320, 480);
+                        writeCover(id, image);
+                        image.recycle();
+                      }
+                      int pageCount = a.pages.size();
+                      String fp = a.fingerprint();
+                      Archive.ComicInfo ci = a.comicInfo;
+                      boolean shouldFlush;
+                      synchronized (dbLock) {
+                        dbWrites.add(
+                            () -> {
+                              exec(
+                                  "UPDATE books SET pages=?,page=min(page,?),done=CASE WHEN done=1 AND ?>pages THEN 0 ELSE done END,fingerprint=?,error='',bundle=0 WHERE id=?",
+                                  pageCount,
+                                  pageCount - 1,
+                                  pageCount,
+                                  fp,
+                                  id);
+                              applyComicInfo(b, ci);
+                            });
+                        shouldFlush = dbWrites.size() >= 16;
+                      }
+                      if (shouldFlush) flushDb.run();
+                    } catch (Archive.Bundle bundle) {
+                      flushDb.run();
+                      ArrayList<Long> added = new ArrayList<>();
+                      synchronized (dbLock) {
+                        exec("UPDATE books SET bundle=1,pages=0,error='' WHERE id=?", id);
+                        expandBundle(b, bundle.volumes, token, added);
+                        pending.addAll(added);
+                      }
+                      if (!added.isEmpty()) {
+                        synchronized (queueLock) {
+                          queue.addAll(added);
+                          total[0] += added.size();
+                          queueLock.notifyAll();
+                        }
+                      }
+                    } catch (Exception e) {
+                      WebDav.forgetDirect(b.url);
+                      if (!lastRound) {
+                        failed.add(id);
+                        continue;
+                      }
+                      String errMsg = reason(e);
+                      boolean shouldFlush;
+                      synchronized (dbLock) {
+                        dbWrites.add(() -> exec("UPDATE books SET error=? WHERE id=?", errMsg, id));
+                        shouldFlush = dbWrites.size() >= 16;
+                      }
+                      if (shouldFlush) flushDb.run();
                     }
-                    String errMsg = reason(e);
-                    boolean shouldFlush;
-                    synchronized (dbLock) {
-                      dbWrites.add(() -> exec("UPDATE books SET error=? WHERE id=?", errMsg, id));
-                      shouldFlush = dbWrites.size() >= 16;
-                    }
-                    if (shouldFlush) flushDb.run();
                   }
                   int finished, curTotal;
                   synchronized (queueLock) {
@@ -906,8 +996,55 @@ final class Library extends SQLiteOpenHelper {
     IndexBatch batch = new IndexBatch(source, token, pending, coverIds);
     boolean isWebDav = WebDav.isUrl(url);
     boolean isPikPak = isWebDav && WebDav.isPikPak(url);
+    Map<String, String> prebuiltCoverByUrl = null;
+    String fastAuth = "";
+    boolean fastNotModified = false;
     if (isWebDav) {
-      scanWebDavTree(url, httpAuth(source), batch, isPikPak, cancelled);
+      fastAuth = httpAuth(source);
+      boolean usedFastIndex = false;
+      if (!isPikPak && WebDav.isFastIndexEnabled(ctx)) {
+        SharedPreferences opt = ctx.getSharedPreferences("options", 0);
+        String etagKey = "fastIndexEtag-" + source;
+        String prevEtag = opt.getString(etagKey, "");
+        WebDav.FastIndexResult fast = WebDav.fetchFastIndex(url, fastAuth, prevEtag);
+        if (fast != null) {
+          usedFastIndex = true;
+          if (fast.notModified) {
+            fastNotModified = true;
+            // 미변경(304)이면 기존 책 중 표지·색인이 누락된 항목만 검사한다.
+            try (Cursor c =
+                getReadableDatabase()
+                    .rawQuery(
+                        "SELECT id,pages,error FROM books WHERE source=? AND missing=0 AND bundle=0",
+                        new String[] {"" + source})) {
+              while (c.moveToNext()) {
+                long bid = c.getLong(0);
+                if (c.getInt(1) == 0
+                    || !c.getString(2).isEmpty()
+                    || !coverIds.contains(bid)) pending.add(bid);
+              }
+            }
+          } else {
+            prebuiltCoverByUrl = new HashMap<>(fast.items.size() * 2);
+            for (WebDav.FastIndexItem item : fast.items) {
+              if (isScanCancelled(cancelled)) return;
+              String rel = item.relPath.replace('\\', '/');
+              int slash = rel.lastIndexOf('/');
+              String fname = slash >= 0 ? rel.substring(slash + 1) : rel;
+              String parentRel = slash >= 0 ? rel.substring(0, slash + 1) : "";
+              String fileUrl = WebDav.buildChildUrl(url, rel);
+              String parentUrl =
+                  parentRel.isEmpty() ? url : WebDav.buildChildUrl(url, parentRel);
+              if (!item.cover.isEmpty()) prebuiltCoverByUrl.put(fileUrl, item.cover);
+              batch.add(fileUrl, fname, parentUrl, item.size, item.mtime);
+            }
+            if (!fast.etag.isEmpty()) opt.edit().putString(etagKey, fast.etag).apply();
+          }
+        }
+      }
+      if (!usedFastIndex) {
+        scanWebDavTree(url, fastAuth, batch, isPikPak, cancelled);
+      }
     } else if (url.startsWith("smb://")) {
       CIFSContext smb = session(source);
       ArrayDeque<String> dirs = new ArrayDeque<>();
@@ -968,7 +1105,9 @@ final class Library extends SQLiteOpenHelper {
     }
     if (isScanCancelled(cancelled)) return;
     batch.flush();
-    exec("UPDATE books SET missing=1 WHERE source=? AND seen<>?", source, token);
+    if (!fastNotModified) {
+      exec("UPDATE books SET missing=1 WHERE source=? AND seen<>?", source, token);
+    }
     assignCustomOrderToNewGroups(preExistingGroups);
     applyDefaultCoversToNewGroups(preExistingGroups, new Random());
     notice.changed();
@@ -977,7 +1116,8 @@ final class Library extends SQLiteOpenHelper {
     if (rules.getInt(rulesKey, 0) < RULES) recheckBundles(source, token, pending);
     if (isScanCancelled(cancelled)) return;
     if (isWebDav && !pending.isEmpty()) {
-      indexPendingWebDav(token, pending, notice, isPikPak, cancelled);
+      indexPendingWebDav(
+          token, pending, notice, isPikPak, cancelled, url, fastAuth, prebuiltCoverByUrl);
     } else if (!url.startsWith("smb://") && pending.size() > 1) {
       indexPendingLocal(token, pending, notice, cancelled);
     } else {
@@ -1294,7 +1434,23 @@ final class Library extends SQLiteOpenHelper {
   void applyComicInfo(Book b, Archive.ComicInfo info) {
     String cs = info != null ? info.series : "";
     String cn = info != null ? info.number : "";
-    exec("UPDATE books SET comicSeries=?,comicNumber=? WHERE id=?", cs, cn, b.id);
+    String wr = info != null ? info.writer : "";
+    String gn = info != null ? info.genre : "";
+    String sm = info != null ? info.summary : "";
+    String pb = info != null ? info.publisher : "";
+    String yr = info != null ? info.year : "";
+    String mg = info != null ? info.manga : "";
+    exec(
+        "UPDATE books SET comicSeries=?,comicNumber=?,writer=?,genre=?,summary=?,publisher=?,year=?,manga=? WHERE id=?",
+        cs,
+        cn,
+        wr,
+        gn,
+        sm,
+        pb,
+        yr,
+        mg,
+        b.id);
     if (!cs.isEmpty() && !b.manualGroup) {
       String cleanSeries = Order.cleanComicSeries(cs);
       if (cleanSeries.isEmpty()) cleanSeries = cs;
@@ -1539,7 +1695,7 @@ final class Library extends SQLiteOpenHelper {
       long token,
       List<Long> pending,
       Set<Long> coverIds) {
-    if (filename == null || !filename.toLowerCase(Locale.ROOT).matches("(?s).*\\.(cbz|zip)$"))
+    if (filename == null || !Archive.isSupportedComicFile(filename, isExtraFormatsEnabled(ctx)))
       return;
     String title = Order.stem(filename), series = Order.legacySeries(filename);
     if (series.isEmpty()) series = title;
@@ -1700,6 +1856,22 @@ final class Library extends SQLiteOpenHelper {
 
   File coverFile(long id) {
     return new File(covers, id + ".jpg");
+  }
+
+  void writeCoverRaw(long id, byte[] jpegBytes) throws IOException {
+    if (jpegBytes == null || jpegBytes.length == 0) return;
+    File temp = File.createTempFile("thumb-", null, covers);
+    try (FileOutputStream out = new FileOutputStream(temp)) {
+      out.write(jpegBytes);
+    } catch (IOException e) {
+      temp.delete();
+      throw e;
+    }
+    if (!temp.renameTo(coverFile(id))) {
+      temp.delete();
+      throw new IOException("표지 저장 실패");
+    }
+    bumpCoverVersion(id);
   }
 
   void writeCover(long id, Bitmap image) throws IOException {

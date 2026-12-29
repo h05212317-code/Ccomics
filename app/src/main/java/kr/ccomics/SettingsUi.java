@@ -474,6 +474,19 @@ final class SettingsUi {
                 host.settingsDirty = true;
               });
 
+          addSwitchRow(
+              displayCard,
+              "고속 서재 렌더링 (RecyclerView)",
+              "수천 권 대규모 서재에서 스크롤과 부분 갱신을 최적화합니다",
+              ShelfRecyclerController.isEnabled(host),
+              on -> {
+                host.prefs
+                    .edit()
+                    .putBoolean(ShelfRecyclerController.PREF_RECYCLER_SHELF, on)
+                    .apply();
+                host.settingsDirty = true;
+              });
+
           // ── 2. 저장공간 (파일시스템 stat 집계를 백그라운드에서 비동기 조회해 진입 멈춤을 없앤다) ──
           LinearLayout storageCard = section(content, "저장공간");
 
@@ -702,6 +715,30 @@ final class SettingsUi {
                 DownloadService.onNetworkStateChanged(host);
               });
 
+          addSwitchRow(
+              remoteAutoCard,
+              "PC 서버 LAN 직결 자동 전환",
+              "집 Wi-Fi에서 PC 서버 LAN 주소가 응답하면 외부 중계 대신 직결로 고속 전송합니다",
+              WebDav.isLanDirectEnabled(host),
+              on -> {
+                host.prefs.edit().putBoolean(WebDav.PREF_PC_LAN_DIRECT, on).apply();
+                WebDav.syncLanSettings(host, host.db);
+              });
+
+          addSwitchRow(
+              remoteAutoCard,
+              "PC 서버 빠른 JSON 인덱스·표지 캐시",
+              "PC 서버 2.0의 단일 인덱스(.ccomics/index.json)와 사전 표지로 새로고침을 가속합니다",
+              WebDav.isFastIndexEnabled(host),
+              on -> host.prefs.edit().putBoolean(WebDav.PREF_PC_FAST_INDEX, on).apply());
+
+          addSwitchRow(
+              remoteAutoCard,
+              "QR 코드 원클릭 연결 허용",
+              "PC 서버 설정 창 QR 코드를 카메라로 스캔해 바로 연결할 수 있게 합니다",
+              WebDav.isQrPairingEnabled(host),
+              on -> host.prefs.edit().putBoolean(WebDav.PREF_QR_PAIRING, on).apply());
+
           // ── 4. 폴더 및 서재 ──
           LinearLayout folderCard = section(content, "폴더 및 서재");
 
@@ -797,6 +834,26 @@ final class SettingsUi {
                         host.toast(changed + "개 작품 표지를 " + modes[idx] + " 바꿨습니다.");
                       }
                     });
+              });
+
+          addSwitchRow(
+              folderCard,
+              "ComicInfo 작가·장르·줄거리·자동 방향",
+              "ComicInfo.xml의 작가·장르 검색, 작품 상세 줄거리 카드, 일본만화 RTL 자동 판정을 켭니다",
+              Library.isComicInfoExtendedEnabled(host),
+              on -> {
+                host.prefs.edit().putBoolean(Library.PREF_COMIC_INFO_EXTENDED, on).apply();
+                host.settingsDirty = true;
+              });
+
+          addSwitchRow(
+              folderCard,
+              "PDF · 7z(CB7) 확장 포맷 지원",
+              "ZIP·CBZ 외에 PDF와 7z·CB7 파일도 서재 스캔 및 열기 대상에 포함합니다",
+              Library.isExtraFormatsEnabled(host),
+              on -> {
+                host.prefs.edit().putBoolean(Library.PREF_EXTRA_FORMATS, on).apply();
+                host.settingsDirty = true;
               });
 
           addActionRow(
@@ -1139,7 +1196,10 @@ final class SettingsUi {
     card.addView(top, -1, -2);
 
     // 모드 설명
-    TextView desc = host.label(modeDescription(mode), 12, host.muted, false);
+    String savedLan = !pikpak ? host.prefs.getString("sourceLanUrl-" + src.id, "") : "";
+    String descText = modeDescription(mode);
+    if (!savedLan.isEmpty()) descText += "\nLAN 직결: " + savedLan;
+    TextView desc = host.label(descText, 12, host.muted, false);
     desc.setPadding(0, host.dp(8), 0, host.dp(8));
     card.addView(desc, -1, -2);
 
@@ -1150,7 +1210,9 @@ final class SettingsUi {
             mode,
             nextMode -> {
               host.setSourceMode(src.id, nextMode);
-              desc.setText(modeDescription(nextMode));
+              String updated = modeDescription(nextMode);
+              if (!savedLan.isEmpty()) updated += "\nLAN 직결: " + savedLan;
+              desc.setText(updated);
               host.selected = "";
               host.settingsDirty = true;
               if (nextMode == Main.SOURCE_ON) {
@@ -1164,7 +1226,7 @@ final class SettingsUi {
             });
     card.addView(seg, -1, -2);
 
-    // 하단 액션 버튼: 다시 읽기 · 계정 수정 · 연결 해제
+    // 하단 액션 버튼: 다시 읽기 · 계정 수정 · (PC만 LAN 주소) · 연결 해제
     View line = new View(host);
     line.setBackgroundColor(dividerColor());
     LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-1, host.dp(1));
@@ -1188,6 +1250,14 @@ final class SettingsUi {
     actions.addView(
         smallCardAction("계정 수정", host.ink, () -> host.editSourceAuthDialog(src)),
         new LinearLayout.LayoutParams(0, -2, 1));
+    if (!pikpak) {
+      actions.addView(
+          smallCardAction(
+              "LAN 주소",
+              savedLan.isEmpty() ? host.ink : host.accent,
+              () -> SourceConnectorUi.editLanUrlDialog(host, src)),
+          new LinearLayout.LayoutParams(0, -2, 1));
+    }
     actions.addView(
         smallCardAction("연결 해제", dangerColor(), () -> host.confirmRemoveSource(src)),
         new LinearLayout.LayoutParams(0, -2, 1));
@@ -1313,6 +1383,16 @@ final class SettingsUi {
               host.prefs.getBoolean("splitWidePages", false),
               on -> {
                 host.prefs.edit().putBoolean("splitWidePages", on).apply();
+                r.optionsChanged();
+              });
+
+          addSwitchRow(
+              viewCard,
+              "웹툰 초장축 타일링 렌더링",
+              "세로 보기에서 초장축 웹툰 이미지를 화면 영역만 선명하게 분할 렌더링합니다",
+              host.prefs.getBoolean(WebtoonTileCache.PREF_WEBTOON_TILING, false),
+              on -> {
+                host.prefs.edit().putBoolean(WebtoonTileCache.PREF_WEBTOON_TILING, on).apply();
                 r.optionsChanged();
               });
 
@@ -1469,6 +1549,17 @@ final class SettingsUi {
               hintIdx,
               idx ->
                   host.prefs.edit().putInt("volumeHintMs", Main.VOLUME_HINT_CHOICES_MS[idx]).apply());
+
+          addSwitchRow(
+              navCard,
+              "썸네일 그리드 페이지 점프",
+              "하단 탐색 바에 전체 페이지 썸네일 '목록' 버튼을 표시합니다",
+              ReaderThumbGrid.isEnabled(host),
+              on ->
+                  host.prefs
+                      .edit()
+                      .putBoolean(ReaderThumbGrid.PREF_READER_THUMB_GRID, on)
+                      .apply());
 
           addActionRow(
               navCard,
