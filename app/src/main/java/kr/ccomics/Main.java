@@ -886,7 +886,11 @@ public final class Main extends Activity {
   }
 
   boolean showShelfCount() {
-    return prefs.getBoolean("showShelfCount", false);
+    return prefs != null && prefs.getBoolean("showShelfCount", false);
+  }
+
+  boolean showMenuCount() {
+    return prefs == null || prefs.getBoolean("showMenuCount", true);
   }
 
   boolean showFloatingResume() {
@@ -945,7 +949,10 @@ public final class Main extends Activity {
       TextView name =
           label((active ? "✓  " : "") + filterNames[idx], 15, active ? accent : ink, active);
       weight(item, name);
-      item.addView(label(String.valueOf(counts[idx]), 14, active ? countAccentColor() : muted, true));
+      if (showMenuCount()) {
+        item.addView(
+            label(String.valueOf(counts[idx]), 14, active ? countAccentColor() : muted, true));
+      }
       item.setOnClickListener(
           v -> {
             detachDownloadAutoOpen();
@@ -986,7 +993,9 @@ public final class Main extends Activity {
           label((active ? "✓  " : "") + shelfNames.get(i), 15, active ? accent : ink, active);
       one(name);
       weight(item, name);
-      item.addView(label(String.valueOf(scount), 14, active ? countAccentColor() : muted, true));
+      if (showMenuCount()) {
+        item.addView(label(String.valueOf(scount), 14, active ? countAccentColor() : muted, true));
+      }
       item.setOnClickListener(
           v -> {
             detachDownloadAutoOpen();

@@ -247,10 +247,10 @@ final class ShelfRecyclerController {
         box.addView(div, dlp);
 
         LinearLayout line = host.row();
-        TextView stars = host.label("", 15, host.ink, true);
+        TextView stars = host.label("", 18, host.ink, true);
         host.weight(line, stars);
         TextView sort = host.label("", 13, host.muted, true);
-        sort.setPadding(host.dp(8), host.dp(2), host.dp(8), host.dp(2));
+        sort.setPadding(host.dp(6), host.dp(4), host.dp(7), host.dp(4));
         sort.setOnClickListener(v -> host.pickSort());
         line.addView(sort);
         TextView count = host.label("", 14, host.countAccentColor(), true);
@@ -299,14 +299,18 @@ final class ShelfRecyclerController {
       if (holder instanceof HeaderVH) {
         HeaderVH h = (HeaderVH) holder;
         h.divider.setVisibility(entry.secIndex == 0 ? View.GONE : View.VISIBLE);
-        h.stars.setText(entry.rating > 0 ? host.styledStars(entry.rating) : "별점 없음");
+        h.stars.setText(host.styledStars(entry.rating));
+        boolean showCount = host.showShelfCount();
         if (entry.secIndex == 0) {
           h.sort.setVisibility(View.VISIBLE);
           h.sort.setText(host.sortLabel(host.currentSort(), host.currentSortDesc()));
+          h.sort.setPadding(host.dp(6), host.dp(4), host.dp(showCount ? 7 : 2), host.dp(4));
         } else {
           h.sort.setVisibility(View.GONE);
         }
+        h.count.setTextColor(host.countAccentColor());
         h.count.setText(String.valueOf(entry.count));
+        h.count.setVisibility(showCount ? View.VISIBLE : View.GONE);
         return;
       }
 

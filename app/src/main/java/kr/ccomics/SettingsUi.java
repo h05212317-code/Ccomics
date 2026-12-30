@@ -434,13 +434,20 @@ final class SettingsUi {
 
           addSwitchRow(
               displayCard,
-              "작품 수 표시",
-              "책장 옆에 개수 표시",
+              "메인 서재 작품 수 표시",
+              "별점·정렬·검색 줄 오른쪽에 작품 수 표시",
               host.showShelfCount(),
               on -> {
                 host.prefs.edit().putBoolean("showShelfCount", on).apply();
                 host.settingsDirty = true;
               });
+
+          addSwitchRow(
+              displayCard,
+              "보기·책장 메뉴 작품 수 표시",
+              "좌상단 [전체] 메뉴의 보기·책장 목록에 개수 표시",
+              host.showMenuCount(),
+              on -> host.prefs.edit().putBoolean("showMenuCount", on).apply());
 
           addSwitchRow(
               displayCard,

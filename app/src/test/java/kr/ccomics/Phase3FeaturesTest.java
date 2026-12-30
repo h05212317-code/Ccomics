@@ -438,6 +438,43 @@ public class Phase3FeaturesTest {
           host.shelfRecycler.layoutManager.getSpanSizeLookup().getSpanSize(0));
       assertEquals(1, host.shelfRecycler.layoutManager.getSpanSizeLookup().getSpanSize(1));
 
+      // RecyclerView 헤더는 '메인 서재 작품 수 표시(showShelfCount)' OFF일 때 개수를 숨기고, ON일 때만 표시해야 한다.
+      androidx.recyclerview.widget.RecyclerView.ViewHolder hdrOff =
+          host.shelfRecycler.adapter.onCreateViewHolder(host.shelfRecycler.recycler, 0);
+      host.shelfRecycler.adapter.onBindViewHolder(hdrOff, 0);
+      ViewGroup hdrLineOff = (ViewGroup) ((ViewGroup) hdrOff.itemView).getChildAt(1);
+      assertEquals(View.GONE, hdrLineOff.getChildAt(2).getVisibility());
+
+      host.prefs.edit().putBoolean("showShelfCount", true).apply();
+      host.shelfRecycler.adapter.onBindViewHolder(hdrOff, 0);
+      assertEquals(View.VISIBLE, hdrLineOff.getChildAt(2).getVisibility());
+      host.prefs.edit().putBoolean("showShelfCount", false).apply();
+
+      // 설정에 메인 서재 vs 보기·책장 메뉴 작품 수 스위치가 명확히 분리돼 있고 각각 독립 동작한다.
+      host.settings();
+      Switch mainCountSw = findSwitch(host.settingsOverlay, "메인 서재 작품 수 표시");
+      Switch menuCountSw = findSwitch(host.settingsOverlay, "보기·책장 메뉴 작품 수 표시");
+      assertNotNull(mainCountSw);
+      assertNotNull(menuCountSw);
+      assertFalse(mainCountSw.isChecked());
+      assertTrue(menuCountSw.isChecked());
+      host.closeSettings();
+
+      // 좌상단 보기·책장 메뉴: showMenuCount ON일 때 개수 표시, OFF일 때 개수 숨김
+      host.showLibraryMenu();
+      AlertDialog menuOn = ShadowAlertDialog.getLatestAlertDialog();
+      assertNotNull(menuOn);
+      assertNotNull(findText(Shadows.shadowOf(menuOn).getView(), "2"));
+      menuOn.dismiss();
+
+      host.prefs.edit().putBoolean("showMenuCount", false).apply();
+      host.showLibraryMenu();
+      AlertDialog menuOff = ShadowAlertDialog.getLatestAlertDialog();
+      assertNotNull(menuOff);
+      assertNull(findText(Shadows.shadowOf(menuOff).getView(), "2"));
+      menuOff.dismiss();
+      host.prefs.edit().putBoolean("showMenuCount", true).apply();
+
       // 뷰어 썸네일 그리드 점프: 기본 OFF에서는 하단 바에 '목록' 없음, ON이면 표시·열기·점프 동작
       Reader r = new Reader(host, new Archive(host, Uri.fromFile(zip1).toString(), null), lib.get(1));
       host.reader = r;
